@@ -68,6 +68,10 @@ if have_system or have_tools
   endif
 endif
 
+if host_os == 'windows' and libusb.found()
+  tests += {'test-usb-host-instance-id': [libusb]}
+endif
+
 if have_block
   tests += {
     'test-coroutine': [testblock],
