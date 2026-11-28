@@ -712,10 +712,13 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
         vcxt.values[idx++].Reg64 = env->pat;
         assert(whpx_register_names[idx] == WHvX64RegisterSysenterCs);
         vcxt.values[idx++].Reg64 = env->sysenter_cs;
+        /* An AMD host keeps 32 bits of them (whpx_access_msr) */
         assert(whpx_register_names[idx] == WHvX64RegisterSysenterEip);
-        vcxt.values[idx++].Reg64 = env->sysenter_eip;
+        vcxt.values[idx++].Reg64 = is_host_cpu_intel() ?
+            env->sysenter_eip : (uint32_t)env->sysenter_eip;
         assert(whpx_register_names[idx] == WHvX64RegisterSysenterEsp);
-        vcxt.values[idx++].Reg64 = env->sysenter_esp;
+        vcxt.values[idx++].Reg64 = is_host_cpu_intel() ?
+            env->sysenter_esp : (uint32_t)env->sysenter_esp;
         assert(whpx_register_names[idx] == WHvX64RegisterStar);
         vcxt.values[idx++].Reg64 = env->star;
 #ifdef TARGET_X86_64
@@ -1393,9 +1396,16 @@ static target_ulong read_cr(CPUState *cpu, int cr)
     return val.Reg64;
 }
 
-static bool whpx_access_msr(CPUX86State *env, uint32_t msr, bool write,
+/*
+ * Keep Intel guest MSRs that Hyper-V answers with #GP on AMD hosts, and keep
+ * 64-bit SYSENTER_ESP/_EIP in env while syncing the low 32 bits to Hyper-V on
+ * non-Intel hosts (upstream 4025704118 / f56d36ff50).
+ */
+static bool whpx_access_msr(CPUState *cs, uint32_t msr, bool write,
                             uint64_t *value)
 {
+    CPUX86State *env = &X86_CPU(cs)->env;
+
     switch (msr) {
     case MSR_CORE_THREAD_COUNT:
         if (write) {
@@ -1412,14 +1422,26 @@ static bool whpx_access_msr(CPUX86State *env, uint32_t msr, bool write,
         break;
     case MSR_IA32_SYSENTER_ESP:
         if (write) {
+            WHV_REGISTER_NAME name = WHvX64RegisterSysenterEsp;
+            WHV_REGISTER_VALUE reg = {
+                .Reg64 = is_host_cpu_intel() ? *value : (uint32_t)*value,
+            };
             env->sysenter_esp = *value;
+            whp_dispatch.WHvSetVirtualProcessorRegisters(
+                whpx_global.partition, cs->cpu_index, &name, 1, &reg);
         } else {
             *value = env->sysenter_esp;
         }
         break;
     case MSR_IA32_SYSENTER_EIP:
         if (write) {
+            WHV_REGISTER_NAME name = WHvX64RegisterSysenterEip;
+            WHV_REGISTER_VALUE reg = {
+                .Reg64 = is_host_cpu_intel() ? *value : (uint32_t)*value,
+            };
             env->sysenter_eip = *value;
+            whp_dispatch.WHvSetVirtualProcessorRegisters(
+                whpx_global.partition, cs->cpu_index, &name, 1, &reg);
         } else {
             *value = env->sysenter_eip;
         }
@@ -1429,6 +1451,18 @@ static bool whpx_access_msr(CPUX86State *env, uint32_t msr, bool write,
             env->msr_ia32_misc_enable = *value;
         } else {
             *value = env->msr_ia32_misc_enable;
+        }
+        break;
+    case MSR_IA32_FEATURE_CONTROL:
+        if (write) {
+            env->msr_ia32_feature_control = *value;
+        } else {
+            *value = env->msr_ia32_feature_control;
+        }
+        break;
+    case 0xce: /* MSR_PLATFORM_INFO */
+        if (!write) {
+            *value = 0;
         }
         break;
     default:
@@ -1444,7 +1478,7 @@ static bool whpx_simulate_rdmsr(CPUState *cs)
     uint32_t msr = ECX(env);
     uint64_t val = 0;
 
-    if (!whpx_access_msr(env, msr, false, &val)) {
+    if (!whpx_access_msr(cs, msr, false, &val)) {
         error_report("WHPX: unknown msr 0x%x", msr);
         x86_emul_raise_exception(&X86_CPU(cpu)->env, EXCP0D_GPF, 0);
         return 1;
@@ -1463,7 +1497,7 @@ static bool whpx_simulate_wrmsr(CPUState *cs)
     uint32_t msr = ECX(env);
     uint64_t data = ((uint64_t)EDX(env) << 32) | EAX(env);
 
-    if (!whpx_access_msr(env, msr, true, &data)) {
+    if (!whpx_access_msr(cs, msr, true, &data)) {
         error_report("WHPX: unknown msr 0x%x val %llx", msr, data);
         x86_emul_raise_exception(&X86_CPU(cpu)->env, EXCP0D_GPF, 0);
         return 1;
@@ -2552,7 +2586,7 @@ int whpx_vcpu_run(CPUState *cpu)
                 val = X86_CPU(cpu)->env.apic_bus_freq;
             }
 
-            if (whpx_access_msr(&X86_CPU(cpu)->env,
+            if (whpx_access_msr(cpu,
                                 vcpu->exit_ctx.MsrAccess.MsrNumber,
                                 vcpu->exit_ctx.MsrAccess.AccessInfo.IsWrite,
                                 &val)) {
@@ -3138,6 +3172,7 @@ static void whpx_set_intercept_msr_gp(Object *obj, Visitor *v,
         return;
     }
 
+    whpx->intercept_msr_gp_given = mode != ON_OFF_AUTO_AUTO;
     switch (mode) {
     case ON_OFF_AUTO_ON:
         whpx->intercept_msr_gp = true;
@@ -3148,7 +3183,6 @@ static void whpx_set_intercept_msr_gp(Object *obj, Visitor *v,
         break;
 
     case ON_OFF_AUTO_AUTO:
-        whpx->intercept_msr_gp = false;
         break;
     default:
         /*
@@ -3240,6 +3274,11 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
     if (!init_whp_dispatch()) {
         ret = -ENOSYS;
         goto error;
+    }
+
+    /* On an AMD host, for an Intel guest's SYSENTER MSRs (whpx_access_msr) */
+    if (!whpx->intercept_msr_gp_given) {
+        whpx->intercept_msr_gp = !is_host_cpu_intel();
     }
 
     /* for isapc, disable Hyper-V enlightenments and LAPIC */
