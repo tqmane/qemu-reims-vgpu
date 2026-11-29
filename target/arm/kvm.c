@@ -20,12 +20,15 @@
 #include "qemu/main-loop.h"
 #include "qom/object.h"
 #include "qapi/error.h"
+#include "qapi/qapi-builtin-type-infos.h"
 #include "system/system.h"
 #include "system/runstate.h"
 #include "system/ramblock.h"
 #include "system/kvm.h"
 #include "system/kvm_int.h"
+#include "system/hw_accel.h"
 #include "kvm_arm.h"
+#include "arm-powerctl.h"
 #include "cpu.h"
 #include "cpu-sysregs.h"
 #include "trace.h"
@@ -62,6 +65,7 @@ typedef struct ARMHostCPUFeatures {
     uint32_t target;
     uint32_t sve_vq_supported;
     const char *dtb_compatible;
+    Error *probe_err;
 } ARMHostCPUFeatures;
 
 static ARMHostCPUFeatures arm_host_cpu_features;
@@ -104,13 +108,14 @@ static int kvm_arm_vcpu_finalize(ARMCPU *cpu, int feature)
 }
 
 bool kvm_arm_create_scratch_host_vcpu(int *fdarray,
-                                      struct kvm_vcpu_init *init)
+                                      struct kvm_vcpu_init *init, Error **errp)
 {
     int ret = 0, kvmfd = -1, vmfd = -1, cpufd = -1;
     int max_vm_pa_size;
 
     kvmfd = qemu_open_old("/dev/kvm", O_RDWR);
     if (kvmfd < 0) {
+        error_setg_errno(errp, errno, "Failed to open /dev/kvm");
         goto err;
     }
     max_vm_pa_size = ioctl(kvmfd, KVM_CHECK_EXTENSION, KVM_CAP_ARM_VM_IPA_SIZE);
@@ -121,6 +126,7 @@ bool kvm_arm_create_scratch_host_vcpu(int *fdarray,
         vmfd = ioctl(kvmfd, KVM_CREATE_VM, max_vm_pa_size);
     } while (vmfd == -1 && errno == EINTR);
     if (vmfd < 0) {
+        error_setg_errno(errp, errno, "Failed to create the scratch VM");
         goto err;
     }
 
@@ -140,6 +146,7 @@ bool kvm_arm_create_scratch_host_vcpu(int *fdarray,
 
     cpufd = ioctl(vmfd, KVM_CREATE_VCPU, 0);
     if (cpufd < 0) {
+        error_setg_errno(errp, errno, "Failed to create the scratch VCPU");
         goto err;
     }
 
@@ -153,12 +160,16 @@ bool kvm_arm_create_scratch_host_vcpu(int *fdarray,
 
         ret = ioctl(vmfd, KVM_ARM_PREFERRED_TARGET, &preferred);
         if (ret < 0) {
+            error_setg_errno(errp, errno,
+                             "Failed to get the preferred KVM target");
             goto err;
         }
         init->target = preferred.target;
     }
     ret = ioctl(cpufd, KVM_ARM_VCPU_INIT, init);
     if (ret < 0) {
+        error_setg_errno(errp, errno,
+                         "Failed to initialize the scratch VCPU");
         goto err;
     }
 
@@ -312,13 +323,19 @@ static uint32_t kvm_arm_sve_get_vls(int fd)
     return vls[0] & MAKE_64BIT_MASK(0, ARM_MAX_VQ);
 }
 
-static void kvm_arm_get_host_cpu_features(ARMHostCPUFeatures *ahcf)
+/**
+ * kvm_arm_get_host_cpu_features:
+ * @ahcf: host CPU feature struct to populate
+ * @errp: error handle
+ *
+ * Identify the feature bits corresponding to the host CPU by creating a
+ * scratch VM/vCPU and querying its ID registers.
+ *
+ * On failure, @ahcf->target is QEMU_KVM_ARM_TARGET_NONE and *errp is set
+ * On success, @ahcf->target is set to a valid KVM target.
+ */
+static void kvm_arm_get_host_cpu_features(ARMHostCPUFeatures *ahcf, Error **errp)
 {
-    /* Identify the feature bits corresponding to the host CPU, and
-     * fill out the ARMHostCPUClass fields accordingly. To do this
-     * we have to create a scratch VM, create a single CPU inside it,
-     * and then query that CPU for the relevant ID registers.
-     */
     int fdarray[3];
     bool sve_supported;
     bool el2_supported;
@@ -330,6 +347,7 @@ static void kvm_arm_get_host_cpu_features(ARMHostCPUFeatures *ahcf)
     ahcf->dtb_compatible = "arm,armv8";
 
     if (!kvm_enabled()) {
+        error_setg(errp, "KVM is not enabled");
         return;
     }
 
@@ -371,7 +389,7 @@ static void kvm_arm_get_host_cpu_features(ARMHostCPUFeatures *ahcf)
         features |= 1ULL << ARM_FEATURE_PMU;
     }
 
-    if (!kvm_arm_create_scratch_host_vcpu(fdarray, &init)) {
+    if (!kvm_arm_create_scratch_host_vcpu(fdarray, &init, errp)) {
         return;
     }
 
@@ -502,6 +520,7 @@ static void kvm_arm_get_host_cpu_features(ARMHostCPUFeatures *ahcf)
     kvm_arm_destroy_scratch_host_vcpu(fdarray);
 
     if (err < 0) {
+        error_setg(errp, "Failed to read some host CPU ID registers");
         return;
     }
 
@@ -528,7 +547,8 @@ void kvm_arm_set_cpu_features_from_host(ARMCPU *cpu)
     CPUARMState *env = &cpu->env;
 
     if (!arm_host_cpu_features.dtb_compatible) {
-        kvm_arm_get_host_cpu_features(&arm_host_cpu_features);
+        kvm_arm_get_host_cpu_features(&arm_host_cpu_features,
+                                      &arm_host_cpu_features.probe_err);
     }
 
     cpu->kvm_target = arm_host_cpu_features.target;
@@ -538,7 +558,7 @@ void kvm_arm_set_cpu_features_from_host(ARMCPU *cpu)
          * We can't report this error yet, so flag that we need to
          * in arm_cpu_realizefn().
          */
-        cpu->host_cpu_probe_failed = true;
+        cpu->host_cpu_probe_err = error_copy(arm_host_cpu_features.probe_err);
         return;
     }
 
@@ -865,6 +885,7 @@ static bool kvm_arm_reg_syncs_via_cpreg_list(uint64_t regidx)
 /**
  * kvm_arm_init_cpreg_list:
  * @cpu: ARMCPU
+ * @errp: Error handle
  *
  * Initialize the ARMCPU cpreg list according to the kernel's
  * definition of what CPU registers it knows about (and throw away
@@ -872,7 +893,7 @@ static bool kvm_arm_reg_syncs_via_cpreg_list(uint64_t regidx)
  *
  * Returns: 0 if success, else < 0 error code
  */
-static int kvm_arm_init_cpreg_list(ARMCPU *cpu)
+static int kvm_arm_init_cpreg_list(ARMCPU *cpu, Error **errp)
 {
     struct kvm_reg_list rl;
     struct kvm_reg_list *rlp;
@@ -882,12 +903,17 @@ static int kvm_arm_init_cpreg_list(ARMCPU *cpu)
     rl.n = 0;
     ret = kvm_vcpu_ioctl(cs, KVM_GET_REG_LIST, &rl);
     if (ret != -E2BIG) {
+        if (ret < 0) {
+            error_setg_errno(errp, -ret,
+                             "failed to get KVM register list size");
+        }
         return ret;
     }
     rlp = g_malloc(sizeof(struct kvm_reg_list) + rl.n * sizeof(uint64_t));
     rlp->n = rl.n;
     ret = kvm_vcpu_ioctl(cs, KVM_GET_REG_LIST, rlp);
     if (ret) {
+        error_setg_errno(errp, -ret, "failed to get KVM register list");
         goto out;
     }
     /* Sort the list we get back from the kernel, since cpreg_tuples
@@ -904,7 +930,7 @@ static int kvm_arm_init_cpreg_list(ARMCPU *cpu)
         case KVM_REG_SIZE_U64:
             break;
         default:
-            fprintf(stderr, "Can't handle size of register in kernel list\n");
+            error_setg(errp, "Can't handle size of register in kernel list");
             ret = -EINVAL;
             goto out;
         }
@@ -930,7 +956,7 @@ static int kvm_arm_init_cpreg_list(ARMCPU *cpu)
         /* Shouldn't happen unless kernel is inconsistent about
          * what registers exist.
          */
-        fprintf(stderr, "Initial read of kernel register state failed\n");
+        error_setg(errp, "Initial read of kernel register state failed");
         ret = -EINVAL;
         goto out;
     }
@@ -1484,6 +1510,23 @@ static int kvm_arm_handle_dabt_nisv(ARMCPU *cpu, uint64_t esr_iss,
                                     uint64_t fault_ipa)
 {
     CPUARMState *env = &cpu->env;
+    uint32_t insn;
+    bool done;
+
+    /*
+     * KVM cannot decode an access without an instruction syndrome: pair,
+     * writeback and SIMD&FP loads and stores. Where it reached a device
+     * QEMU emulates, emulate the instruction, as HVF does; where QEMU has
+     * no device at the address, such as KVM's own interrupt controller,
+     * the access fails and the guest takes the external abort as before.
+     */
+    bql_lock();
+    done = arm_emulate_isv0_mmio(CPU(cpu), fault_ipa, true, &insn);
+    bql_unlock();
+    if (done) {
+        return 0;
+    }
+
     /*
      * Request KVM to inject the external data abort into the guest
      */
@@ -1509,6 +1552,167 @@ static int kvm_arm_handle_dabt_nisv(ARMCPU *cpu, uint64_t esr_iss,
         error_printf("KVM unable to emulate faulting instruction.\n");
     }
     return -1;
+}
+
+bool kvm_arm_forward_smccc_range(uint32_t base, uint32_t nr, Error **errp)
+{
+    struct kvm_smccc_filter filter = {
+        .base = base,
+        .nr_functions = nr,
+        .action = KVM_SMCCC_FILTER_FWD_TO_USER,
+    };
+    struct kvm_device_attr attr = {
+        .group = KVM_ARM_VM_SMCCC_CTRL,
+        .attr = KVM_ARM_VM_SMCCC_FILTER,
+        .addr = (uintptr_t)&filter,
+    };
+    int ret = kvm_vm_ioctl(kvm_state, KVM_SET_DEVICE_ATTR, &attr);
+
+    if (ret < 0) {
+        error_setg_errno(errp, -ret, "KVM_ARM_VM_SMCCC_FILTER for SMCCC "
+                         "functions 0x%" PRIx32 "+0x%" PRIx32, base, nr);
+        return false;
+    }
+    return true;
+}
+
+bool kvm_arm_forward_psci_cpu_on(Error **errp)
+{
+    static const uint32_t fns[] = {
+        QEMU_PSCI_0_2_FN_CPU_ON,
+        QEMU_PSCI_0_2_FN64_CPU_ON,
+    };
+    struct kvm_device_attr has = {
+        .group = KVM_ARM_VM_SMCCC_CTRL,
+        .attr = KVM_ARM_VM_SMCCC_FILTER,
+    };
+    int i, ret;
+
+    /*
+     * Not kvm_vm_check_attr(): arm64 KVM answers KVM_HAS_DEVICE_ATTR on the
+     * VM without reporting KVM_CAP_VM_ATTRIBUTES, which that asks for.
+     */
+    if (kvm_vm_ioctl(kvm_state, KVM_HAS_DEVICE_ATTR, &has) < 0) {
+        error_setg(errp, "KVM cannot pass PSCI CPU_ON to QEMU: the host "
+                   "kernel has no SMCCC filter (KVM_ARM_VM_SMCCC_FILTER, "
+                   "Linux 6.4)");
+        return false;
+    }
+    for (i = 0; i < ARRAY_SIZE(fns); i++) {
+        struct kvm_smccc_filter filter = {
+            .base = fns[i],
+            .nr_functions = 1,
+            .action = KVM_SMCCC_FILTER_FWD_TO_USER,
+        };
+        struct kvm_device_attr attr = {
+            .group = KVM_ARM_VM_SMCCC_CTRL,
+            .attr = KVM_ARM_VM_SMCCC_FILTER,
+            .addr = (uintptr_t)&filter,
+        };
+
+        ret = kvm_vm_ioctl(kvm_state, KVM_SET_DEVICE_ATTR, &attr);
+        if (ret < 0) {
+            error_setg_errno(errp, -ret, "KVM_ARM_VM_SMCCC_FILTER for SMCCC "
+                             "function 0x%" PRIx32, fns[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Run on the CPU that CPU_ON starts, after arm_set_cpu_on()'s own work:
+ * that work resets the CPU and gives it its entry state in env, which KVM
+ * has not seen, so hand KVM all of it, the power state with it.
+ */
+static void kvm_arm_cpu_on_put_state(CPUState *cs, run_on_cpu_data data)
+{
+    cpu_synchronize_post_reset(cs);
+}
+
+static int32_t kvm_arm_psci_cpu_on(CPUState *cs, uint64_t mpidr,
+                                   uint64_t entry, uint64_t context_id)
+{
+    CPUState *target = arm_get_cpu_by_id(mpidr);
+    int32_t ret;
+
+    if (!target) {
+        return QEMU_PSCI_RET_INVALID_PARAMS;
+    }
+    /*
+     * KVM still serves CPU_OFF, so a CPU that QEMU last saw on may have
+     * turned itself off since: read its power state back from KVM.
+     */
+    if (target != cs && ARM_CPU(target)->power_state != PSCI_OFF) {
+        cpu_synchronize_state(target);
+    }
+    ret = arm_set_cpu_on(mpidr, entry, context_id, arm_current_el(cpu_env(cs)),
+                         true);
+    if (ret == QEMU_ARM_POWERCTL_RET_SUCCESS) {
+        /*
+         * Queued behind arm_set_cpu_on()'s work while the BQL is held, so
+         * the target runs both in this order before it next enters KVM.
+         */
+        async_run_on_cpu(target, kvm_arm_cpu_on_put_state, RUN_ON_CPU_NULL);
+    }
+    return ret;
+}
+
+/*
+ * An SMCCC call that kvm_arm_forward_psci_cpu_on() had KVM pass to QEMU.
+ * KVM has already moved the PC past the HVC or SMC; the result goes in x0.
+ */
+static int kvm_arm_handle_hypercall(ARMCPU *cpu, struct kvm_run *run)
+{
+    CPUState *cs = CPU(cpu);
+    CPUARMState *env = &cpu->env;
+    uint64_t fn = run->hypercall.nr;
+    uint64_t mpidr, entry, context_id;
+    int32_t ret;
+
+    if (fn != QEMU_PSCI_0_2_FN_CPU_ON && fn != QEMU_PSCI_0_2_FN64_CPU_ON) {
+        /*
+         * A call a board forwarded only to answer it as TCG and HVF do:
+         * NOT_SUPPORTED in x0, every other register as the caller left it.
+         * KVM's own answer also zeroes x1 to x3. Calls such as these can
+         * come on every context switch, so set x0 alone, without the BQL.
+         */
+        uint64_t x0 = (int64_t)QEMU_PSCI_RET_NOT_SUPPORTED;
+
+        if (cs->vcpu_dirty) {
+            env->xregs[0] = x0;
+            return 0;
+        }
+        return kvm_set_one_reg(cs, KVM_REG_ARM64 | KVM_REG_SIZE_U64 |
+                               KVM_REG_ARM_CORE |
+                               KVM_REG_ARM_CORE_REG(regs.regs[0]), &x0);
+    }
+
+    bql_lock();
+    cpu_synchronize_state(cs);
+    mpidr = env->xregs[1];
+    entry = env->xregs[2];
+    context_id = env->xregs[3];
+
+    switch (fn) {
+    case QEMU_PSCI_0_2_FN_CPU_ON:
+        mpidr = (uint32_t)mpidr;
+        entry = (uint32_t)entry;
+        context_id = (uint32_t)context_id;
+        ret = kvm_arm_psci_cpu_on(cs, mpidr, entry, context_id);
+        break;
+    case QEMU_PSCI_0_2_FN64_CPU_ON:
+        ret = kvm_arm_psci_cpu_on(cs, mpidr, entry, context_id);
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "%s: unexpected SMCCC call 0x%" PRIx64
+                      " from KVM\n", __func__, fn);
+        ret = QEMU_PSCI_RET_NOT_SUPPORTED;
+        break;
+    }
+    env->xregs[0] = (int64_t)ret;
+    bql_unlock();
+    return 0;
 }
 
 /**
@@ -1603,6 +1807,9 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
         /* External DABT with no valid iss to decode */
         ret = kvm_arm_handle_dabt_nisv(cpu, run->arm_nisv.esr_iss,
                                        run->arm_nisv.fault_ipa);
+        break;
+    case KVM_EXIT_HYPERCALL:
+        ret = kvm_arm_handle_hypercall(cpu, run);
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "%s: un-handled exit reason %d\n",
@@ -1820,7 +2027,7 @@ static void kvm_arch_set_eager_split_size(Object *obj, Visitor *v,
 
 void kvm_arch_accel_class_init(ObjectClass *oc)
 {
-    object_class_property_add(oc, "eager-split-size", "size",
+    object_class_property_add(oc, "eager-split-size", "size", &size_type_info,
                               kvm_arch_get_eager_split_size,
                               kvm_arch_set_eager_split_size, NULL, NULL);
 
@@ -2002,27 +2209,18 @@ int kvm_arch_pre_create_vcpu(CPUState *cpu, Error **errp)
     return 0;
 }
 
-int kvm_arch_init_vcpu(CPUState *cs)
+/* Determine init features for this CPU */
+static void kvm_arm_vcpu_prepare_init_features(ARMCPU *cpu)
 {
-    int ret;
-    uint64_t mpidr;
-    ARMCPU *cpu = ARM_CPU(cs);
+    CPUState *cs = CPU(cpu);
     CPUARMState *env = &cpu->env;
-    uint64_t psciver;
 
-    if (cpu->kvm_target == QEMU_KVM_ARM_TARGET_NONE) {
-        error_report("KVM is not supported for this guest CPU type");
-        return -EINVAL;
-    }
-
-    qemu_add_vm_change_state_handler(kvm_arm_vm_state_change, cpu);
-
-    /* Determine init features for this CPU */
     memset(cpu->kvm_init_features, 0, sizeof(cpu->kvm_init_features));
+
     if (cs->start_powered_off) {
         cpu->kvm_init_features[0] |= 1 << KVM_ARM_VCPU_POWER_OFF;
     }
-    if (cpu->psci_version != QEMU_PSCI_VERSION_0_1 &&
+    if (cpu->psci_version != QEMU_PSCI_VERSION_0_1 && cs->kvm_state &&
         kvm_check_extension(cs->kvm_state, KVM_CAP_ARM_PSCI_0_2)) {
         /*
          * Versions >= v0.2 are backward compatible with v0.2
@@ -2046,20 +2244,47 @@ int kvm_arch_init_vcpu(CPUState *cs)
     if (cpu->has_el2 && kvm_arm_el2_supported()) {
         cpu->kvm_init_features[0] |= 1 << KVM_ARM_VCPU_HAS_EL2;
     }
+}
+
+int kvm_arch_init_vcpu(CPUState *cs, Error **errp)
+{
+    int ret;
+    uint64_t mpidr;
+    ARMCPU *cpu = ARM_CPU(cs);
+    uint64_t psciver;
+
+    if (cpu->kvm_target == QEMU_KVM_ARM_TARGET_NONE) {
+        error_setg(errp, "KVM is not supported for this guest CPU type");
+        return -EINVAL;
+    }
+
+    if (cpu->kvm_target == QEMU_KVM_ARM_TARGET_CORTEX_A53 ||
+        cpu->kvm_target == QEMU_KVM_ARM_TARGET_CORTEX_A57) {
+        warn_report_once("Using the cortex-a53 and cortex-a57 CPU types "
+                         "with KVM is deprecated. Use the max or host CPU "
+                         "types instead.");
+    }
+
+    qemu_add_vm_change_state_handler(kvm_arm_vm_state_change, cpu);
+
+    kvm_arm_vcpu_prepare_init_features(cpu);
 
     /* Do KVM_ARM_VCPU_INIT ioctl */
     ret = kvm_arm_vcpu_init(cpu);
     if (ret) {
+        error_setg_errno(errp, -ret, "failed kvm_arm_vcpu_init");
         return ret;
     }
 
     if (cpu_isar_feature(aa64_sve, cpu)) {
         ret = kvm_arm_sve_set_vls(cpu);
         if (ret) {
+            error_setg_errno(errp, -ret, "failed kvm_arm_sve_set_vls");
             return ret;
         }
         ret = kvm_arm_vcpu_finalize(cpu, KVM_ARM_VCPU_SVE);
         if (ret) {
+            error_setg_errno(errp, -ret, "failed kvm_arm_vcpu_finalize");
             return ret;
         }
     }
@@ -2068,11 +2293,12 @@ int kvm_arch_init_vcpu(CPUState *cs)
         psciver = cpu->psci_version;
         ret = kvm_set_one_reg(cs, KVM_REG_ARM_PSCI_VERSION, &psciver);
         if (ret) {
-            error_report("KVM in this kernel does not support PSCI version %d.%d",
-                         (int) PSCI_VERSION_MAJOR(psciver),
-                         (int) PSCI_VERSION_MINOR(psciver));
-            error_printf("Consider setting the kvm-psci-version property on the "
-                         "migration source.\n");
+            error_setg_errno(errp, -ret,
+                             "KVM in this kernel does not support PSCI version %d.%d",
+                             (int) PSCI_VERSION_MAJOR(psciver),
+                             (int) PSCI_VERSION_MINOR(psciver));
+            error_append_hint(errp, "Consider setting the kvm-psci-version property "
+                              "on the migration source.\n");
             return ret;
         }
     }
@@ -2094,11 +2320,13 @@ int kvm_arch_init_vcpu(CPUState *cs)
      */
     ret = kvm_get_one_reg(cs, ARM64_SYS_REG(ARM_CPU_ID_MPIDR), &mpidr);
     if (ret) {
+        error_setg_errno(errp, -ret, "failed retrieving MPIDR value");
         return ret;
     }
+    SET_IDREG(&cpu->isar, MPIDR, mpidr);
     cpu->mp_affinity = mpidr & ARM64_AFFINITY_MASK;
 
-    return kvm_arm_init_cpreg_list(cpu);
+    return kvm_arm_init_cpreg_list(cpu, errp);
 }
 
 int kvm_arch_destroy_vcpu(CPUState *cs)
@@ -2646,7 +2874,7 @@ void arm_gic_cap_kvm_probe(GICCapability *v2, GICCapability *v3)
 {
     int fdarray[3];
 
-    if (!kvm_arm_create_scratch_host_vcpu(fdarray, NULL)) {
+    if (!kvm_arm_create_scratch_host_vcpu(fdarray, NULL, NULL)) {
         return;
     }
 

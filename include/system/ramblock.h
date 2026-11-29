@@ -41,9 +41,19 @@ struct RAMBlock {
     int fd;
     uint64_t fd_offset;
 #ifdef _WIN32
-    HANDLE win32_section; /* Owns the section behind host, or NULL for prealloc. */
+    /*
+     * Shared RAM's section (RAM_SHARED): @host is a view of the whole
+     * section, which the paging file backs, so another mapping of it shares
+     * the block's pages. NULL for RAM that is not such a view.
+     */
+    HANDLE section;
 #endif
-    int guest_memfd;
+    /*
+     * When RAM_GUEST_MEMFD_PRIVATE flag is set, this ramblock can have
+     * private pages backed by guest_memfd_private specified, while shared
+     * pages are backed by the ramblock on its own.
+     */
+    int guest_memfd_private;
     RamBlockAttributes *attributes;
     size_t page_size;
     /* dirty bitmap used during migration */
@@ -180,6 +190,9 @@ void qemu_ram_set_migratable(RAMBlock *rb);
 void qemu_ram_unset_migratable(RAMBlock *rb);
 bool qemu_ram_is_named_file(const RAMBlock *rb);
 int qemu_ram_get_fd(const RAMBlock *rb);
+#ifdef _WIN32
+HANDLE qemu_ram_get_section(const RAMBlock *rb);
+#endif
 
 size_t qemu_ram_pagesize(const RAMBlock *block);
 size_t qemu_ram_pagesize_largest(void);
@@ -255,7 +268,7 @@ static inline unsigned long int ramblock_recv_bitmap_offset(void *host_addr,
  *  @resized: callback after calls to qemu_ram_resize
  *  @ram_flags: RamBlock flags. Supported flags: RAM_SHARED, RAM_PMEM,
  *              RAM_NORESERVE, RAM_PROTECTED, RAM_NAMED_FILE, RAM_READONLY,
- *              RAM_READONLY_FD, RAM_GUEST_MEMFD
+ *              RAM_READONLY_FD, RAM_GUEST_MEMFD_PRIVATE
  *  @mem_path or @fd: specify the backing file or device
  *  @offset: Offset into target file
  *  @grow: extend file if necessary (but an empty file is always extended).

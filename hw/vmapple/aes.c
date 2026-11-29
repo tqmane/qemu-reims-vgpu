@@ -18,6 +18,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/vmapple/vmapple.h"
 #include "migration/vmstate.h"
+#include "qapi/error.h"
 #include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -536,6 +537,16 @@ static const MemoryRegionOps aes2_ops = {
     },
 };
 
+/*
+ * A guest reboot resets the engine as it was at power-on, with its FIFO,
+ * keys, IVs and mode, and lowers its interrupt. A guest that panics in the
+ * middle of a command leaves words of it in the FIFO: kept, they become the
+ * head of the next boot's first command, which the engine then fails as
+ * invalid (REG_IRQ_STATUS_INVALID_CMD), and macOS panics on that
+ * ("AES Error: IntStatus 0x4"). The interrupt line keeps its level across
+ * a reset unless the device lowers it, and an in-kernel GIC (HVF's, KVM's)
+ * then raises the line's interrupt in the next boot.
+ */
 static void aes_reset(Object *obj, ResetType type)
 {
     AESState *s = APPLE_AES(obj);
@@ -545,6 +556,14 @@ static void aes_reset(Object *obj, ResetType type)
     s->irq_status = 0;
     s->irq_enable = 0;
     s->watermark = 0;
+    s->flag_info = 0;
+    memset(s->fifo, 0, sizeof(s->fifo));
+    s->fifo_idx = 0;
+    memset(s->key, 0, sizeof(s->key));
+    memset(s->iv, 0, sizeof(s->iv));
+    s->is_encrypt = false;
+    s->block_mode = QCRYPTO_CIPHER_MODE_ECB;
+    aes_update_irq(s);
 }
 
 static void aes_init(Object *obj)
@@ -559,10 +578,45 @@ static void aes_init(Object *obj)
     s->as = &address_space_memory;
 }
 
+/*
+ * The guest's DATA commands run on QEMU's ciphers. A build that found no
+ * crypto library (gnutls, nettle or libgcrypt) has none: each DATA command
+ * then fails, stays at the head of the FIFO, and the guest waits for it
+ * forever. A macOS guest sends one as it mounts its root volume, so refuse
+ * to start rather than hang there.
+ */
+static void aes_realize(DeviceState *dev, Error **errp)
+{
+    static const QCryptoCipherAlgo algs[] = {
+        QCRYPTO_CIPHER_ALGO_AES_128,
+        QCRYPTO_CIPHER_ALGO_AES_192,
+        QCRYPTO_CIPHER_ALGO_AES_256,
+    };
+    static const QCryptoCipherMode modes[] = {
+        QCRYPTO_CIPHER_MODE_ECB,
+        QCRYPTO_CIPHER_MODE_CBC,
+    };
+
+    for (size_t a = 0; a < ARRAY_SIZE(algs); a++) {
+        for (size_t m = 0; m < ARRAY_SIZE(modes); m++) {
+            if (!qcrypto_cipher_supports(algs[a], modes[m])) {
+                error_setg(errp, "%s needs %s in %s mode, which this QEMU "
+                           "lacks: build it with a crypto library (gnutls, "
+                           "nettle or libgcrypt)", TYPE_APPLE_AES,
+                           QCryptoCipherAlgo_str(algs[a]),
+                           QCryptoCipherMode_str(modes[m]));
+                return;
+            }
+        }
+    }
+}
+
 static void aes_class_init(ObjectClass *klass, const void *data)
 {
+    DeviceClass *dc = DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
+    dc->realize = aes_realize;
     rc->phases.hold = aes_reset;
 }
 

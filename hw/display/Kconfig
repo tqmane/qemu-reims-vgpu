@@ -150,11 +150,7 @@ config XLNX_DISPLAYPORT
 config DM163
     bool
 
-config MAC_PVG_MMIO
+config REIMS_GRAPHICS_PCI
     bool
-    depends on MAC_PVG && AARCH64
-
-config MAC_PVG_PCI
-    bool
-    depends on MAC_PVG && PCI
+    depends on REIMS_GRAPHICS && PCI && MSI_NONBROKEN
     default y if PCI_DEVICES

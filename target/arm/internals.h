@@ -431,11 +431,14 @@ void arm_restore_state_to_opc(CPUState *cs,
 #ifdef CONFIG_TCG
 TCGTBCPUState arm_get_tb_cpu_state(CPUState *cs);
 void arm_cpu_synchronize_from_tb(CPUState *cs, const TranslationBlock *tb);
-
-/* Our implementation of TCGCPUOps::cpu_exec_halt */
-bool arm_cpu_exec_halt(CPUState *cs);
 int arm_cpu_mmu_index(CPUState *cs, bool ifetch);
 #endif /* CONFIG_TCG */
+
+extern const struct SemihostingCPUOps arm_semihosting_ops;
+void arm_get_dump_info(const CPUState *cs, ArchDumpInfo *info,
+                       const GuestPhysBlockList *guest_phys_blocks);
+size_t arm_get_note_size(const CPUState *cs, int class, int machine,
+                         int nr_cpus);
 
 typedef enum ARMFPRounding {
     FPROUNDING_TIEEVEN,
@@ -1886,6 +1889,20 @@ void define_gcs_cpregs(ARMCPU *cpu);
 /* Add the cpreg definitions for OMAP CP15 regs */
 void define_omap_cp_regs(ARMCPU *cpu);
 
+#ifndef CONFIG_USER_ONLY
+/**
+ * arm_cpu_set_irq: Assert or clear an IRQ/FIQ/etc interrupt line
+ * @cpu: CPU to set interrupt on
+ * @irq: one of the ARM_CPU_IRQ/ARM_CPU_FIQ/ARM_CPU_VIRQ/etc values
+ * @level: 0 to deassert, non-zero to assert
+ *
+ * This function is called by the qemu_irq_handler function
+ * when IRQ etc are real inbound GPIO lines; it is also called
+ * directly by the GICv5 CPU interface.
+ */
+void arm_cpu_set_irq(ARMCPU *cpu, int irq, int level);
+#endif
+
 /* Add the cpreg definitions for the GICv5 CPU interface */
 void define_gicv5_cpuif_regs(ARMCPU *cpu);
 
@@ -2086,5 +2103,21 @@ bool arm_cpu_match_cpreg_mig_tolerance(ARMCPU *cpu, uint64_t kvmidx,
  * arm_set_cpu_power_state() - set power state synced with halt_reason
  */
 void arm_set_cpu_power_state(ARMCPU *cpu, ARMPSCIState state);
+
+/**
+ * arm_emulate_isv0_mmio:
+ * @cpu: the CPU whose load or store took the data abort
+ * @ipa: the access's intermediate physical address
+ * @strict: refuse, changing no register, when an access fails
+ * @insn_out: set to the instruction read from the guest
+ *
+ * Emulates the load or store at the CPU's PC that took a data abort with
+ * no instruction syndrome (ISV=0), as accelerators report for pair,
+ * writeback and SIMD&FP accesses, against QEMU's address space. Returns
+ * true with the instruction complete, its registers and PC updated in env,
+ * or false for an instruction it does not cover.
+ */
+bool arm_emulate_isv0_mmio(CPUState *cpu, hwaddr ipa, bool strict,
+                           uint32_t *insn_out);
 
 #endif

@@ -60,6 +60,18 @@ typedef struct PWVoice {
 
     pwvolume volume;
     bool muted;
+
+    /*
+     * The capture overruns: the cycles that found the ring full, and the
+     * bytes they dropped. Written on PipeWire's data thread, read once the
+     * stream is gone.
+     */
+    uint64_t overruns, overrun_bytes;
+    /*
+     * The bytes qpw_read skipped in a full ring to read its newest audio.
+     * Written by the reader, read once the stream is gone.
+     */
+    uint64_t skipped_bytes;
 } PWVoice;
 
 typedef struct PWVoiceOut {
@@ -171,6 +183,7 @@ capture_on_process(void *data)
     buf = b->buffer;
     p = buf->datas[0].data;
     if (p == NULL) {
+        pw_stream_queue_buffer(v->stream, b);
         return;
     }
     offs = SPA_MIN(buf->datas[0].chunk->offset, buf->datas[0].maxsize);
@@ -181,11 +194,27 @@ capture_on_process(void *data)
 
     if (filled < 0) {
         error_report("%p: underrun write:%u filled:%d", p, index, filled);
-    } else {
-        if ((uint32_t) filled + n_bytes > RINGBUFFER_SIZE) {
-            error_report("%p: overrun write:%u filled:%d + size:%u > max:%u",
-            p, index, filled, n_bytes, RINGBUFFER_SIZE);
+        pw_stream_queue_buffer(v->stream, b);
+        return;
+    } else if ((uint32_t) filled + n_bytes > RINGBUFFER_SIZE) {
+        /*
+         * Nothing has read the ring for as long as it holds: the guest's
+         * input stream runs, and the guest takes none of it. The source runs
+         * on, a cycle each quantum (every 5.3 ms at 256 frames of 48 kHz),
+         * each finding the ring full: what does not fit is dropped, said at
+         * the first such cycle and counted, and the count is said as the
+         * stream closes.
+         */
+        uint32_t room = RINGBUFFER_SIZE - (uint32_t)filled;
+
+        if (v->overruns++ == 0) {
+            warn_report("pipewire: capture stream %s: its %u-byte buffer is "
+                        "full of audio nothing has read: captured audio is "
+                        "dropped while it stays full, and counted",
+                        pw_stream_get_name(v->stream), RINGBUFFER_SIZE);
         }
+        v->overrun_bytes += n_bytes - room;
+        n_bytes = room;
     }
     spa_ringbuffer_write_data(&v->ring,
                                 v->buffer, RINGBUFFER_SIZE,
@@ -243,8 +272,28 @@ qpw_read(HWVoiceIn *hw, void *data, size_t len)
     avail = spa_ringbuffer_get_read_index(&v->ring, &index);
 
     trace_pw_read(avail, index, len);
+    if (avail <= 0) {
+        l = 0;
+        goto done_unlock;
+    }
 
-    if (avail < (int32_t) len) {
+    if ((uint32_t)avail >= RINGBUFFER_SIZE && (size_t)avail > len) {
+        /*
+         * A full ring holds its oldest audio: capture_on_process drops what
+         * does not fit. Read from its start, it would give the reader as
+         * much stale audio as it holds (about 24 s of 16-bit stereo at
+         * 44.1 kHz), and that delay for the rest of the stream. Skip to the
+         * newest len bytes, in whole frames, and count what is skipped. A
+         * reader that keeps up never finds the ring full.
+         */
+        uint32_t skip = ((uint32_t)avail - len) / v->frame_size * v->frame_size;
+
+        index += skip;
+        avail -= skip;
+        v->skipped_bytes += skip;
+    }
+
+    if ((size_t)avail < len) {
         len = avail;
     }
 
@@ -278,6 +327,9 @@ static size_t qpw_buffer_get_free(HWVoiceOut *hw)
 
     filled = spa_ringbuffer_get_write_index(&v->ring, &index);
     avail = v->highwater_mark - filled;
+    if (avail < 0) {
+        avail = 0;
+    }
 
 done_unlock:
     pw_thread_loop_unlock(c->thread_loop);
@@ -304,17 +356,24 @@ qpw_write(HWVoiceOut *hw, void *data, size_t len)
     avail = v->highwater_mark - filled;
 
     trace_pw_write(filled, avail, index, len);
+    if (avail <= 0) {
+        len = 0;
+        goto done_unlock;
+    }
 
-    if (len > avail) {
+    if (len > (size_t)avail) {
         len = avail;
     }
 
     if (filled < 0) {
         error_report("%p: underrun write:%u filled:%d", pw, index, filled);
+        len = 0;
+        goto done_unlock;
     } else {
         if ((uint32_t) filled + len > RINGBUFFER_SIZE) {
             error_report("%p: overrun write:%u filled:%d + size:%zu > max:%u",
             pw, index, filled, len, RINGBUFFER_SIZE);
+            len = RINGBUFFER_SIZE - (uint32_t)filled;
         }
     }
 
@@ -612,13 +671,26 @@ qpw_init_in(HWVoiceIn *hw, struct audsettings *as)
 static void
 qpw_voice_fini(AudioPw *c, PWVoice *v)
 {
+    g_autofree char *name = NULL;
+
     if (!v->stream) {
         return;
     }
     pw_thread_loop_lock(c->thread_loop);
+    name = g_strdup(pw_stream_get_name(v->stream));
     pw_stream_destroy(v->stream);
     v->stream = NULL;
     pw_thread_loop_unlock(c->thread_loop);
+    if (v->overruns) {
+        info_report("pipewire: capture stream %s: %" PRIu64 " bytes of "
+                    "captured audio dropped in %" PRIu64 " cycles that found "
+                    "its buffer full", name, v->overrun_bytes, v->overruns);
+    }
+    if (v->skipped_bytes) {
+        info_report("pipewire: capture stream %s: %" PRIu64 " bytes of its "
+                    "oldest audio skipped to read the newest", name,
+                    v->skipped_bytes);
+    }
 }
 
 static void
@@ -650,7 +722,23 @@ qpw_enable_out(HWVoiceOut *hw, bool enable)
 static void
 qpw_enable_in(HWVoiceIn *hw, bool enable)
 {
-    qpw_voice_set_enabled(AUDIO_PW(hw->s), &PW_VOICE_IN(hw)->v, enable);
+    AudioPw *c = AUDIO_PW(hw->s);
+    PWVoice *v = &PW_VOICE_IN(hw)->v;
+
+    if (enable) {
+        uint32_t index;
+
+        /*
+         * What the stream captured before it stopped is stale: a capture
+         * that starts again gives the reader what the source captures from
+         * then on, as ALSA's snd_pcm_drop and snd_pcm_start do for alsa.
+         */
+        pw_thread_loop_lock(c->thread_loop);
+        spa_ringbuffer_get_write_index(&v->ring, &index);
+        spa_ringbuffer_read_update(&v->ring, index);
+        pw_thread_loop_unlock(c->thread_loop);
+    }
+    qpw_voice_set_enabled(c, v, enable);
 }
 
 static void

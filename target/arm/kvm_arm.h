@@ -105,6 +105,7 @@ struct kvm_vcpu_init;
  * @init: filled in with the necessary values for creating a host
  * vcpu. If NULL is provided, will not init the vCPU (though the cpufd
  * will still be set up).
+ * @errp: Error handle
  *
  * Create a scratch vcpu in its own VM of the type preferred by the host
  * kernel (as would be used for '-cpu host'), for purposes of probing it
@@ -114,7 +115,7 @@ struct kvm_vcpu_init;
  * false on failure (and fdarray and init are not valid).
  */
 bool kvm_arm_create_scratch_host_vcpu(int *fdarray,
-                                      struct kvm_vcpu_init *init);
+                                      struct kvm_vcpu_init *init, Error **errp);
 
 /**
  * kvm_arm_destroy_scratch_host_vcpu:
@@ -224,6 +225,32 @@ void kvm_arm_pmu_set_irq(ARMCPU *cpu, int irq);
 void kvm_arm_pvtime_init(ARMCPU *cpu, uint64_t ipa);
 
 int kvm_arm_set_irq(int cpu, int irqtype, int irq, int level);
+
+/**
+ * kvm_arm_forward_psci_cpu_on:
+ * @errp: error object
+ *
+ * Has KVM pass the guest's PSCI CPU_ON calls to QEMU, which starts the
+ * target CPU through arm_set_cpu_on() as it does under TCG and HVF, so that
+ * properties such as cpu-on-copies-pauth-keys apply under KVM too. KVM
+ * keeps serving every other PSCI call. Call it before any vCPU runs.
+ *
+ * Returns: true on success; false, with @errp set, if the host kernel has
+ * no SMCCC filter or refuses it.
+ */
+bool kvm_arm_forward_psci_cpu_on(Error **errp);
+
+/**
+ * kvm_arm_forward_smccc_range:
+ * @base: first SMCCC function ID
+ * @nr: number of function IDs
+ * @errp: error object
+ *
+ * Has KVM pass the SMCCC calls @base to @base + @nr - 1 to QEMU, which
+ * answers each with NOT_SUPPORTED in x0 and leaves every other register as
+ * the caller left it, as TCG and HVF do. Call it before any vCPU runs.
+ */
+bool kvm_arm_forward_smccc_range(uint32_t base, uint32_t nr, Error **errp);
 
 void kvm_arm_enable_mte(Object *cpuobj, Error **errp);
 

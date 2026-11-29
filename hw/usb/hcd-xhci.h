@@ -150,8 +150,9 @@ typedef struct XHCIEvent {
 } XHCIEvent;
 
 typedef struct XHCIInterrupter {
+    XHCIState *xhci;
     uint32_t iman;
-    uint32_t imod;
+    uint32_t imod;  /* IMODI; IMODC counts down while imod_timer is pending */
     uint32_t erstsz;
     uint32_t erstba_low;
     uint32_t erstba_high;
@@ -159,6 +160,11 @@ typedef struct XHCIInterrupter {
     uint32_t erdp_high;
 
     bool msix_used, er_pcs;
+
+    /* Interrupt Pending Enable (4.17.5): a non-blocking event awaits */
+    bool ipe;
+    /* expires when IMODC reaches 0 (4.17.2) */
+    QEMUTimer *imod_timer;
 
     dma_addr_t er_start;
     uint32_t er_size;
@@ -199,6 +205,11 @@ typedef struct XHCIState {
      */
     bool (*intr_mapping_supported)(XHCIState *s);
     DeviceState *hostOpaque;
+    /*
+     * Latency Tolerance Messaging Capability (LTC, 4.13.1), set where the
+     * host interconnect has an LTR mechanism (PCI Express)
+     */
+    bool ltm;
 
     /* Operational Registers */
     uint32_t usbcmd;
@@ -221,6 +232,9 @@ typedef struct XHCIState {
     XHCIInterrupter intr[XHCI_MAXINTRS];
 
     XHCIRing cmd_ring;
+
+    /* the BELT of the last Set LTV Command, 0 while none set one */
+    uint16_t belt;
 
     bool nec_quirks;
 } XHCIState;

@@ -17,6 +17,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/iov.h"
+#include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
 #include "system/runstate.h"
@@ -24,10 +25,14 @@
 #include "qapi/error.h"
 #include "hw/audio/virtio-snd.h"
 
+#define MAX_BUFFER_MIB 500
+
 #define VIRTIO_SOUND_JACK_DEFAULT 0
 #define VIRTIO_SOUND_STREAM_DEFAULT 2
 #define VIRTIO_SOUND_CHMAP_DEFAULT 0
 #define VIRTIO_SOUND_HDA_FN_NID 0
+/* input-streams unset: the second half of the streams take input. */
+#define VIRTIO_SOUND_INPUT_STREAMS_HALF UINT32_MAX
 
 typedef enum virtio_snd_pcm_state {
     VIRTIO_SND_PCM_STATE_UNINIT = 0,
@@ -37,6 +42,26 @@ typedef enum virtio_snd_pcm_state {
     VIRTIO_SND_PCM_STATE_STOPPED,
     VIRTIO_SND_PCM_STATE_RELEASED,
 } virtio_snd_pcm_state;
+
+static inline const char *pcm_state_to_str(virtio_snd_pcm_state s)
+{
+    switch (s) {
+    case VIRTIO_SND_PCM_STATE_UNINIT:
+        return "UNINIT";
+    case VIRTIO_SND_PCM_STATE_PARAMS_SET:
+        return "PARAMS_SET";
+    case VIRTIO_SND_PCM_STATE_PREPARED:
+        return "PREPARED";
+    case VIRTIO_SND_PCM_STATE_STARTED:
+        return "STARTED";
+    case VIRTIO_SND_PCM_STATE_STOPPED:
+        return "STOPPED";
+    case VIRTIO_SND_PCM_STATE_RELEASED:
+        return "RELEASED";
+    default:
+        return "invalid";
+    }
+}
 
 static inline bool virtio_snd_pcm_state_prepared(virtio_snd_pcm_state s)
 {
@@ -49,6 +74,13 @@ static void virtio_snd_process_cmdq(VirtIOSound *s);
 static void virtio_snd_pcm_flush(VirtIOSoundPCMStream *stream);
 static void virtio_snd_pcm_close(VirtIOSoundPCMStream *stream);
 static void virtio_snd_pcm_in_cb(void *data, int available);
+static size_t virtio_snd_pcm_get_io_msgs_count(VirtIOSoundPCMStream *stream);
+
+/* The stream's id: its index in the device's array of streams. */
+static uint32_t virtio_snd_pcm_stream_id(VirtIOSoundPCMStream *stream)
+{
+    return stream - stream->s->streams;
+}
 
 static uint32_t supported_formats = BIT(VIRTIO_SND_PCM_FMT_S8)
                                   | BIT(VIRTIO_SND_PCM_FMT_U8)
@@ -121,6 +153,8 @@ static const Property virtio_snd_properties[] = {
                        VIRTIO_SOUND_STREAM_DEFAULT),
     DEFINE_PROP_UINT32("chmaps", VirtIOSound, snd_conf.chmaps,
                        VIRTIO_SOUND_CHMAP_DEFAULT),
+    DEFINE_PROP_UINT32("input-streams", VirtIOSound, input_streams,
+                       VIRTIO_SOUND_INPUT_STREAMS_HALF),
 };
 
 static void
@@ -247,6 +281,11 @@ static void virtio_snd_handle_pcm_info(VirtIOSound *s,
         return;
     }
 
+    if (count == 0) {
+        cmd->payload_size = 0;
+        cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_OK);
+        return;
+    }
     pcm_info = g_new0(virtio_snd_pcm_info, count);
     for (uint32_t i = 0; i < count; i++) {
         stream_id = i + start_id;
@@ -298,8 +337,8 @@ uint32_t virtio_snd_set_pcm_params(VirtIOSound *s,
 
     stream = virtio_snd_pcm_get_stream(s, stream_id);
     if (!stream) {
-        virtio_error(VIRTIO_DEVICE(s), "invalid stream id: %"PRIu32,
-                     stream_id);
+        error_report("%s invalid stream id: %"PRIu32,
+                     VIRTIO_DEVICE(s)->name, stream_id);
         return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
     }
 
@@ -310,7 +349,9 @@ uint32_t virtio_snd_set_pcm_params(VirtIOSound *s,
     case VIRTIO_SND_PCM_STATE_RELEASED:
         break;
     default:
-        virtio_error(VIRTIO_DEVICE(s), "unexpected stream state: %"PRIu32,
+        error_report("%s unexpected stream state in %s: "
+                     "%s (%"PRIu32")", VIRTIO_DEVICE(s)->name,
+                     __func__, pcm_state_to_str(stream->state),
                      stream->state);
         return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
     }
@@ -329,6 +370,37 @@ uint32_t virtio_snd_set_pcm_params(VirtIOSound *s,
         error_report("Stream rate is not supported.");
         return cpu_to_le32(VIRTIO_SND_S_NOT_SUPP);
     }
+    if ((le32_to_cpu(params->features) & ~(stream->info.features)) > 0) {
+        error_report("%s: invalid stream features. "
+                     "Stream %d offers 0x%"PRIx32", "
+                     "guest requested 0x%"PRIx32
+                     " (invalid: 0x%"PRIx32")",
+                     VIRTIO_DEVICE(s)->name, stream_id,
+                     stream->info.features,
+                     le32_to_cpu(params->features),
+                     le32_to_cpu(params->features)
+                     & ~(stream->info.features));
+        return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+    }
+    if (le32_to_cpu(params->buffer_bytes) > MAX_BUFFER_MIB * MiB) {
+        error_report("%s: given buffer_bytes value %"PRIu32" "
+                     "is too big: over %d MiB",
+                     VIRTIO_DEVICE(s)->name,
+                     le32_to_cpu(params->buffer_bytes),
+                     MAX_BUFFER_MIB);
+        return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+    }
+
+    if (le32_to_cpu(params->buffer_bytes)
+        % le32_to_cpu(params->period_bytes) != 0) {
+        error_report("%s: 5.14.6.6.3.2 period_bytes MUST be a divider of "
+                     "buffer_bytes, i.e. buffer_bytes %% period_bytes == 0. "
+                     "Got buffer_bytes = %"PRIu32", period_bytes = %"PRIu32,
+                     VIRTIO_DEVICE(s)->name,
+                     le32_to_cpu(params->buffer_bytes),
+                     le32_to_cpu(params->period_bytes));
+        return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+    }
 
     st_params = virtio_snd_pcm_get_params(s, stream_id);
 
@@ -339,6 +411,9 @@ uint32_t virtio_snd_set_pcm_params(VirtIOSound *s,
     st_params->channels = params->channels;
     st_params->format = params->format;
     st_params->rate = params->rate;
+    trace_virtio_snd_pcm_params(stream_id, st_params->buffer_bytes,
+                                st_params->period_bytes, st_params->channels,
+                                st_params->format, st_params->rate);
 
     if (virtio_snd_pcm_state_prepared(stream->state)) {
         /* implicit VIRTIO_SND_R_PCM_RELEASE */
@@ -459,7 +534,6 @@ static void virtio_snd_get_qemu_audsettings(audsettings *as,
 static void virtio_snd_pcm_open(VirtIOSoundPCMStream *stream)
 {
     virtio_snd_get_qemu_audsettings(&stream->as, &stream->params);
-    stream->info.channels_max = stream->as.nchannels;
 
     if (stream->info.direction == VIRTIO_SND_D_OUTPUT) {
         stream->voice.out = audio_be_open_out(stream->s->audio_be,
@@ -535,7 +609,9 @@ static uint32_t virtio_snd_pcm_prepare(VirtIOSound *s, uint32_t stream_id)
     case VIRTIO_SND_PCM_STATE_RELEASED:
         break;
     default:
-        virtio_error(VIRTIO_DEVICE(s), "unexpected stream state: %"PRIu32,
+        error_report("%s unexpected stream state in %s: "
+                     "%s (%"PRIu32")", VIRTIO_DEVICE(s)->name,
+                     __func__, pcm_state_to_str(stream->state),
                      stream->state);
         return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
     }
@@ -618,13 +694,17 @@ static uint32_t virtio_snd_pcm_start_stop(VirtIOSound *s,
         return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
     }
 
+    trace_virtio_snd_pcm_state(stream_id, start ? "start" : "stop",
+                               virtio_snd_pcm_get_io_msgs_count(stream));
     if (start) {
         switch (stream->state) {
         case VIRTIO_SND_PCM_STATE_PREPARED:
         case VIRTIO_SND_PCM_STATE_STOPPED:
             break;
         default:
-            virtio_error(VIRTIO_DEVICE(s), "unexpected stream state: %"PRIu32,
+            error_report("%s unexpected stream state in %s start: "
+                         "%s (%"PRIu32")", VIRTIO_DEVICE(s)->name,
+                         __func__, pcm_state_to_str(stream->state),
                          stream->state);
             return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
         }
@@ -635,7 +715,9 @@ static uint32_t virtio_snd_pcm_start_stop(VirtIOSound *s,
         case VIRTIO_SND_PCM_STATE_STARTED:
             break;
         default:
-            virtio_error(VIRTIO_DEVICE(s), "unexpected stream state: %"PRIu32,
+            error_report("%s unexpected stream state in %s stop: "
+                         "%s (%"PRIu32")", VIRTIO_DEVICE(s)->name,
+                         __func__, pcm_state_to_str(stream->state),
                          stream->state);
             return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
         }
@@ -643,7 +725,14 @@ static uint32_t virtio_snd_pcm_start_stop(VirtIOSound *s,
         stream->state = VIRTIO_SND_PCM_STATE_STOPPED;
     }
 
-    virtio_snd_pcm_set_active(stream, start);
+    /*
+     * A started input stream captures only while the driver has buffers
+     * posted for it: virtio_snd_handle_rx_xfer starts its voice, and
+     * virtio_snd_pcm_in_cb stops it.
+     */
+    virtio_snd_pcm_set_active(stream, start &&
+                              (stream->info.direction == VIRTIO_SND_D_OUTPUT ||
+                               !QSIMPLEQ_EMPTY(&stream->queue)));
 
     return cpu_to_le32(VIRTIO_SND_S_OK);
 }
@@ -723,11 +812,13 @@ static void virtio_snd_handle_pcm_release(VirtIOSound *s,
     stream_id = le32_to_cpu(stream_id);
     trace_virtio_snd_handle_pcm_release(stream_id);
     stream = virtio_snd_pcm_get_stream(s, stream_id);
+    if (stream) {
+        trace_virtio_snd_pcm_state(stream_id, "release",
+                                   virtio_snd_pcm_get_io_msgs_count(stream));
+    }
     if (stream == NULL) {
-        error_report("already released stream %"PRIu32, stream_id);
-        virtio_error(VIRTIO_DEVICE(s),
-                     "already released stream %"PRIu32,
-                     stream_id);
+        error_report("%s already released stream %"PRIu32,
+                     VIRTIO_DEVICE(s)->name, stream_id);
         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
         return;
     }
@@ -737,7 +828,9 @@ static void virtio_snd_handle_pcm_release(VirtIOSound *s,
     case VIRTIO_SND_PCM_STATE_STOPPED:
         break;
     default:
-        virtio_error(VIRTIO_DEVICE(s), "unexpected stream state: %"PRIu32,
+        error_report("%s unexpected stream state in %s: "
+                     "%s (%"PRIu32")", VIRTIO_DEVICE(s)->name,
+                     __func__, pcm_state_to_str(stream->state),
                      stream->state);
         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
         return;
@@ -992,6 +1085,8 @@ static void virtio_snd_handle_tx_xfer(VirtIODevice *vdev, VirtQueue *vq)
         }
 
         stream = &vsnd->streams[stream_id];
+        size = MIN(stream->params.buffer_bytes, size);
+
         if (stream->info.direction != VIRTIO_SND_D_OUTPUT) {
             goto tx_err;
         }
@@ -1011,6 +1106,8 @@ static void virtio_snd_handle_tx_xfer(VirtIODevice *vdev, VirtQueue *vq)
         stream->latency_bytes += size;
 
         QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
+        trace_virtio_snd_pcm_queued(stream_id, size,
+                                    virtio_snd_pcm_get_io_msgs_count(stream));
         continue;
 
 tx_err:
@@ -1093,6 +1190,11 @@ static void virtio_snd_handle_rx_xfer(VirtIODevice *vdev, VirtQueue *vq)
         buffer->size = 0;
         buffer->offset = 0;
         QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
+        trace_virtio_snd_pcm_queued(stream_id, size,
+                                    virtio_snd_pcm_get_io_msgs_count(stream));
+        if (stream->state == VIRTIO_SND_PCM_STATE_STARTED) {
+            virtio_snd_pcm_set_active(stream, true);
+        }
 
         continue;
 
@@ -1158,6 +1260,16 @@ static void virtio_snd_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    if (vsnd->input_streams == VIRTIO_SOUND_INPUT_STREAMS_HALF) {
+        vsnd->input_streams = vsnd->snd_conf.streams / 2;
+    }
+    if (vsnd->input_streams > vsnd->snd_conf.streams) {
+        error_setg(errp,
+                   "Invalid number of input streams: %"PRIu32" of %"PRIu32,
+                   vsnd->input_streams, vsnd->snd_conf.streams);
+        return;
+    }
+
     if (vsnd->snd_conf.chmaps > VIRTIO_SND_CHMAP_MAX_SIZE) {
         error_setg(errp,
                    "Invalid number of channel maps: %"PRIu32,
@@ -1185,7 +1297,7 @@ static void virtio_snd_realize(DeviceState *dev, Error **errp)
         stream->info.formats = supported_formats;
         stream->info.rates = supported_rates;
         stream->info.direction =
-            i < vsnd->snd_conf.streams / 2 + (vsnd->snd_conf.streams & 1)
+            i < vsnd->snd_conf.streams - vsnd->input_streams
             ? VIRTIO_SND_D_OUTPUT : VIRTIO_SND_D_INPUT;
         stream->info.channels_min = 1;
         stream->info.channels_max = 2;
@@ -1234,6 +1346,9 @@ static inline void return_tx_buffer(VirtIOSoundPCMStream *stream,
                     buffer,
                     VirtIOSoundPCMBuffer,
                     entry);
+    trace_virtio_snd_pcm_completed(virtio_snd_pcm_stream_id(stream),
+                                   buffer->offset, stream->latency_bytes,
+                                   virtio_snd_pcm_get_io_msgs_count(stream));
     virtio_snd_pcm_buffer_free(buffer);
 }
 
@@ -1297,15 +1412,23 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
 }
 
 /*
- * Flush all buffer data from this input stream's queue into the driver's
- * virtual queue.
+ * Complete an input stream's I/O message: the frames recorded into it, from
+ * the start of its buffer, then the status part, which follows the buffer
+ * (5.14.6.8) wherever the frames end, as a buffer completes partly filled
+ * at the stream's end. The used length is the status' size plus that of the
+ * frames recorded.
  *
  * @stream: VirtIOSoundPCMStream *stream
+ * @buffer: the I/O message's buffer
  */
 static inline void return_rx_buffer(VirtIOSoundPCMStream *stream,
                                     VirtIOSoundPCMBuffer *buffer)
 {
     virtio_snd_pcm_status resp = { 0 };
+    /* virtio_snd_handle_rx_xfer took no message shorter than the status. */
+    size_t status_offset = iov_size(buffer->elem->in_sg, buffer->elem->in_num)
+                           - sizeof(virtio_snd_pcm_status);
+
     resp.status = cpu_to_le32(VIRTIO_SND_S_OK);
     resp.latency_bytes = 0;
     /* Copy data -if any- to guest */
@@ -1316,7 +1439,7 @@ static inline void return_rx_buffer(VirtIOSoundPCMStream *stream,
                  buffer->size);
     iov_from_buf(buffer->elem->in_sg,
                  buffer->elem->in_num,
-                 buffer->size,
+                 status_offset,
                  &resp,
                  sizeof(virtio_snd_pcm_status));
     virtqueue_push(buffer->vq,
@@ -1329,6 +1452,9 @@ static inline void return_rx_buffer(VirtIOSoundPCMStream *stream,
                     buffer,
                     VirtIOSoundPCMBuffer,
                     entry);
+    trace_virtio_snd_pcm_completed(virtio_snd_pcm_stream_id(stream),
+                                   buffer->size, 0,
+                                   virtio_snd_pcm_get_io_msgs_count(stream));
     virtio_snd_pcm_buffer_free(buffer);
 }
 
@@ -1344,6 +1470,18 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
     VirtIOSoundPCMStream *stream = data;
     VirtIOSoundPCMBuffer *buffer;
     size_t size, max_size, to_read;
+
+    if (QSIMPLEQ_EMPTY(&stream->queue)) {
+        /*
+         * Audio came, and the driver has no buffer posted to take it: stop
+         * the voice until it posts one (virtio_snd_handle_rx_xfer). A driver
+         * that keeps its input stream started and posts no buffers for it
+         * (macOS's AppleVirtIOSound starts its input with each output) then
+         * runs no capture on the host.
+         */
+        virtio_snd_pcm_set_active(stream, false);
+        return;
+    }
 
     while (!QSIMPLEQ_EMPTY(&stream->queue)) {
         buffer = QSIMPLEQ_FIRST(&stream->queue);
@@ -1363,14 +1501,18 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
         }
         max_size -= sizeof(virtio_snd_pcm_status);
 
+        /*
+         * A message completes once its buffer is full, whatever its size
+         * against period_bytes: the device MUST NOT complete it before, but
+         * at the stream's end (5.14.6.8, Input Stream), where a flush and a
+         * stopped stream complete it as it is.
+         */
         for (;;) {
             if (buffer->size >= max_size) {
                 return_rx_buffer(stream, buffer);
                 break;
             }
-            to_read = stream->params.period_bytes - buffer->size;
-            to_read = MIN(to_read, available);
-            to_read = MIN(to_read, max_size - buffer->size);
+            to_read = MIN(max_size - buffer->size, available);
             size = audio_be_read(stream->s->audio_be,
                                     stream->voice.in,
                                     buffer->data + buffer->size,
@@ -1381,7 +1523,7 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
             }
             buffer->size += size;
             available -= size;
-            if (buffer->size >= stream->params.period_bytes) {
+            if (buffer->size >= max_size) {
                 return_rx_buffer(stream, buffer);
                 break;
             }
@@ -1448,9 +1590,8 @@ static int virtio_snd_post_load(VirtIODevice *vdev)
     uint32_t i;
 
     for (i = 0; i < s->snd_conf.streams; i++) {
-        struct VirtIOSoundPCMStream *stream;
+        VirtIOSoundPCMStream *stream = &s->streams[i];
 
-        stream = virtio_snd_pcm_get_stream(s, i);
         if (virtio_snd_pcm_state_prepared(stream->state)) {
             virtio_snd_pcm_open(stream);
 

@@ -115,6 +115,8 @@
 #define PORTSC_DR           (1<<30)
 #define PORTSC_WPR          (1<<31)
 
+#define HCCP1_LTC       (1<<6)
+
 #define CRCR_RCS        (1<<0)
 #define CRCR_CS         (1<<1)
 #define CRCR_CA         (1<<2)
@@ -291,6 +293,8 @@ struct XHCIEPContext {
     unsigned int interval;
     int64_t mfindex_last;
     QEMUTimer *kick_timer;
+    /* a Ring Underrun or Overrun event reports this empty ring already */
+    bool iso_empty_reported;
 };
 
 typedef struct XHCIEvRingSeg {
@@ -301,7 +305,8 @@ typedef struct XHCIEvRingSeg {
 } XHCIEvRingSeg;
 
 static void xhci_kick_ep(XHCIState *xhci, unsigned int slotid,
-                         unsigned int epid, unsigned int streamid);
+                         unsigned int epid, unsigned int streamid,
+                         bool doorbell);
 static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid);
 static TRBCCode xhci_disable_ep(XHCIState *xhci, unsigned int slotid,
                                 unsigned int epid);
@@ -534,6 +539,23 @@ static inline void xhci_dma_write_u32s(XHCIState *xhci, dma_addr_t addr,
     }
 }
 
+static bool xhci_read_dcbaa(XHCIState *xhci, unsigned int slotid,
+                            dma_addr_t *octx)
+{
+    dma_addr_t dcbaap = xhci_addr64(xhci->dcbaap_low, xhci->dcbaap_high);
+    uint64_t poctx;
+
+    if (ldq_le_dma(xhci->as, dcbaap + 8 * slotid, &poctx,
+                   MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: DMA memory access failed!\n",
+                      __func__);
+        xhci_die(xhci);
+        return false;
+    }
+    *octx = xhci_mask64(poctx);
+    return true;
+}
+
 static XHCIPort *xhci_lookup_port(XHCIState *xhci, struct USBPort *uport)
 {
     int index;
@@ -578,18 +600,45 @@ static void xhci_intr_update(XHCIState *xhci, int v)
     }
 }
 
+/* IMODI and IMODC count in 250 ns steps */
+#define IMOD_TICK_NS 250
+
+static uint32_t xhci_imodc(XHCIInterrupter *intr)
+{
+    int64_t left;
+
+    if (!timer_pending(intr->imod_timer)) {
+        return 0;
+    }
+    left = timer_expire_time_ns(intr->imod_timer) -
+           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    return left <= 0 ? 0 : MIN(DIV_ROUND_UP(left, IMOD_TICK_NS), 0xffff);
+}
+
+/*
+ * Assert interrupter v's interrupt when a non-blocking event awaits (IPE),
+ * the moderation counter is at 0 and the event handler is not busy (4.17.2):
+ * set IP and EHB, signal the interrupt, and load IMODC with IMODI.
+ */
 static void xhci_intr_raise(XHCIState *xhci, int v)
 {
-    bool pending = (xhci->intr[v].erdp_low & ERDP_EHB);
+    XHCIInterrupter *intr = &xhci->intr[v];
+    uint32_t imodi = intr->imod & 0xffff;
 
-    xhci->intr[v].erdp_low |= ERDP_EHB;
-    xhci->intr[v].iman |= IMAN_IP;
-    xhci->usbsts |= USBSTS_EINT;
-
-    if (pending) {
+    if (!intr->ipe || (intr->erdp_low & ERDP_EHB) ||
+        timer_pending(intr->imod_timer)) {
         return;
     }
-    if (!(xhci->intr[v].iman & IMAN_IE)) {
+
+    intr->erdp_low |= ERDP_EHB;
+    intr->iman |= IMAN_IP;
+    xhci->usbsts |= USBSTS_EINT;
+    if (imodi) {
+        timer_mod(intr->imod_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)imodi * IMOD_TICK_NS);
+    }
+
+    if (!(intr->iman & IMAN_IE)) {
         return;
     }
 
@@ -598,9 +647,22 @@ static void xhci_intr_raise(XHCIState *xhci, int v)
     }
     if (xhci->intr_raise) {
         if (xhci->intr_raise(xhci, v, true)) {
-            xhci->intr[v].iman &= ~IMAN_IP;
+            intr->iman &= ~IMAN_IP;
         }
     }
+}
+
+/* IMODC reached 0 */
+static void xhci_imod_timer(void *opaque)
+{
+    XHCIInterrupter *intr = opaque;
+    XHCIState *xhci = intr->xhci;
+    MemReentrancyGuard *guard = &xhci->parent.mem_reentrancy_guard;
+
+    assert(!guard->engaged_in_io);
+    guard->engaged_in_io = true;
+    xhci_intr_raise(xhci, intr - xhci->intr);
+    guard->engaged_in_io = false;
 }
 
 static inline int xhci_running(XHCIState *xhci)
@@ -643,7 +705,13 @@ static void xhci_write_event(XHCIState *xhci, XHCIEvent *event, int v)
     }
 }
 
-static void xhci_event(XHCIState *xhci, XHCIEvent *event, int v)
+/*
+ * Post an event on interrupter v's ring. A Transfer Event of a TRB with Block
+ * Event Interrupt set (4.17.5) is written without asserting the interrupt
+ * (block_irq): the interrupter's next interrupt brings the guest to it.
+ */
+static void xhci_event_blockable(XHCIState *xhci, XHCIEvent *event, int v,
+                                 bool block_irq)
 {
     XHCIInterrupter *intr;
     dma_addr_t erdp;
@@ -681,9 +749,18 @@ static void xhci_event(XHCIState *xhci, XHCIEvent *event, int v)
         DPRINTF("xhci: ER %d full, drop event\n", v);
     } else {
         xhci_write_event(xhci, event, v);
+        if (block_irq) {
+            return;
+        }
     }
 
+    intr->ipe = true;
     xhci_intr_raise(xhci, v);
+}
+
+static void xhci_event(XHCIState *xhci, XHCIEvent *event, int v)
+{
+    xhci_event_blockable(xhci, event, v, false);
 }
 
 static void xhci_ring_init(XHCIState *xhci, XHCIRing *ring,
@@ -843,6 +920,7 @@ static void xhci_er_reset(XHCIState *xhci, int v)
 
     intr->er_ep_idx = 0;
     intr->er_pcs = 1;
+    intr->ipe = false;
 
     DPRINTF("xhci: event ring[%d]:" DMA_ADDR_FMT " [%d]\n",
             v, intr->er_start, intr->er_size);
@@ -1095,6 +1173,11 @@ static void xhci_ep_kick_timer(void *opaque)
     XHCIEPContext *epctx = opaque;
     MemReentrancyGuard *guard = &epctx->xhci->parent.mem_reentrancy_guard;
 
+    /* a timer armed before a Stop Endpoint restarts nothing (4.6.9) */
+    if (epctx->state != EP_RUNNING) {
+        return;
+    }
+
     assert(!guard->engaged_in_io);
     guard->engaged_in_io = true;
 
@@ -1141,6 +1224,7 @@ static void xhci_init_epctx(XHCIEPContext *epctx,
     }
 
     epctx->interval = 1u << MIN((ctx[0] >> 16) & 0xffu, 18u);
+    epctx->iso_empty_reported = false;
 }
 
 static TRBCCode xhci_enable_ep(XHCIState *xhci, unsigned int slotid,
@@ -1453,6 +1537,7 @@ static TRBCCode xhci_set_ep_dequeue(XHCIState *xhci, unsigned int slotid,
         xhci_ring_init(xhci, &epctx->ring, dequeue & ~0xF);
         epctx->ring.ccs = dequeue & 1;
     }
+    epctx->iso_empty_reported = false;
 
     xhci_set_ep_state(xhci, epctx, sctx, EP_STOPPED);
 
@@ -1509,13 +1594,34 @@ err:
     return -1;
 }
 
+/*
+ * Post the Transfer Events of a transfer's TDs (xHCI 4.10.1.1). Without a
+ * Short Packet, each TRB with IOC posts Success. A Short Packet ends the
+ * data of its TD on the TRB it meets: that TRB posts Short Packet with its
+ * residue if it has ISP or IOC, and that event is the TD Completion Event.
+ * The xHC then advances to the end of the TD, and each later Transfer TRB
+ * with IOC posts Short Packet too, with the TD Completion Event's residue
+ * (4.10.1.1.2): a TD of TRBs with ISP whose last TRB has IOC posts two
+ * events, and software does not take the TD as complete before the one
+ * that points at its last TRB. An Event Data TRB after the Short Packet is
+ * parsed only if no event completed the TD yet, and then only the first
+ * (PAE is 0, 4.10.1.1.1). An error posts one event, at the first TRB with
+ * IOC or the TRB where the data transferred ran out, and ends the report.
+ */
 static void xhci_xfer_report(XHCITransfer *xfer)
 {
     uint32_t edtla = 0;
-    uint32_t short_residual = 0;
     unsigned int left;
-    bool reported = 0;
-    bool shortpkt = 0;
+    /*
+     * The current TD's Short Packet: shortpkt once the TD met it,
+     * short_reported once the TRB it met it on posted its event, with that
+     * event's residue in short_length, and ed_parsed once an Event Data TRB
+     * after it was parsed.
+     */
+    bool shortpkt = false;
+    bool short_reported = false;
+    uint32_t short_length = 0;
+    bool ed_parsed = false;
     XHCIEvent event = {ER_TRANSFER, CC_SUCCESS};
     XHCIState *xhci = xfer->epctx->xhci;
     int i;
@@ -1525,6 +1631,8 @@ static void xhci_xfer_report(XHCITransfer *xfer)
     for (i = 0; i < xfer->trb_count; i++) {
         XHCITRB *trb = &xfer->trbs[i];
         unsigned int chunk = 0;
+        bool short_trb = false;
+        bool post;
 
         switch (TRB_TYPE(*trb)) {
         case TR_SETUP:
@@ -1539,40 +1647,56 @@ static void xhci_xfer_report(XHCITransfer *xfer)
             chunk = trb->status & 0x1ffff;
             if (chunk > left) {
                 chunk = left;
-                if (xfer->status == CC_SUCCESS) {
-                    if (!shortpkt) {
-                        short_residual = (trb->status & 0x1ffff) - chunk;
-                    }
-                    shortpkt = 1;
+                if (xfer->status == CC_SUCCESS && !shortpkt) {
+                    shortpkt = true;
+                    short_trb = true;
                 }
             }
             left -= chunk;
             edtla += chunk;
             break;
         case TR_STATUS:
-            reported = 0;
-            shortpkt = 0;
+            /* the Status Stage is a TD of its own */
+            shortpkt = false;
+            short_reported = false;
+            ed_parsed = false;
             break;
         }
 
-        if ((trb->control & TRB_TR_IOC) ||
-            (!reported && ((shortpkt && (trb->control & TRB_TR_ISP)) ||
-                           (xfer->status != CC_SUCCESS && left == 0)))) {
-            event.slotid = xfer->epctx->slotid;
-            event.epid = xfer->epctx->epid;
-            /*
-             * Later IOC events retain the first short TRB's residue
-             * (xHCI 4.10.1.1).
-             */
-            event.length = shortpkt ? short_residual :
-                                     (trb->status & 0x1ffff) - chunk;
-            event.flags = 0;
-            event.ptr = trb->addr;
-            if (xfer->status == CC_SUCCESS) {
-                event.ccode = shortpkt ? CC_SHORT_PACKET : CC_SUCCESS;
-            } else {
-                event.ccode = xfer->status;
+        event.slotid = xfer->epctx->slotid;
+        event.epid = xfer->epctx->epid;
+        event.length = (trb->status & 0x1ffff) - chunk;
+        event.flags = 0;
+        event.ptr = trb->addr;
+        if (xfer->status != CC_SUCCESS) {
+            post = (trb->control & TRB_TR_IOC) || left == 0;
+            event.ccode = xfer->status;
+        } else if (TRB_TYPE(*trb) == TR_EVDATA && shortpkt) {
+            post = false;
+            if (!short_reported && !ed_parsed) {
+                ed_parsed = true;
+                post = trb->control & TRB_TR_IOC;
             }
+            event.ccode = CC_SHORT_PACKET;
+        } else if (short_trb) {
+            post = trb->control & (TRB_TR_IOC | TRB_TR_ISP);
+            event.ccode = CC_SHORT_PACKET;
+            if (post) {
+                short_reported = true;
+                short_length = event.length;
+            }
+        } else if (shortpkt) {
+            post = trb->control & TRB_TR_IOC;
+            event.ccode = CC_SHORT_PACKET;
+            if (short_reported) {
+                event.length = short_length;
+            }
+        } else {
+            post = trb->control & TRB_TR_IOC;
+            event.ccode = CC_SUCCESS;
+        }
+
+        if (post) {
             if (TRB_TYPE(*trb) == TR_EVDATA) {
                 event.ptr = trb->parameter;
                 event.flags |= TRB_EV_ED;
@@ -1580,20 +1704,28 @@ static void xhci_xfer_report(XHCITransfer *xfer)
                 DPRINTF("xhci_xfer_data: EDTLA=%d\n", event.length);
                 edtla = 0;
             }
-            xhci_event(xhci, &event, TRB_INTR(*trb));
-            reported = 1;
+            /*
+             * Normal, Isoch and Event Data TRBs have BEI; it blocks the
+             * interrupt of a completion, not of an error.
+             */
+            xhci_event_blockable(xhci, &event, TRB_INTR(*trb),
+                                 (TRB_TYPE(*trb) == TR_NORMAL ||
+                                  TRB_TYPE(*trb) == TR_ISOCH ||
+                                  TRB_TYPE(*trb) == TR_EVDATA) &&
+                                 (trb->control & TRB_TR_BEI) &&
+                                 (event.ccode == CC_SUCCESS ||
+                                  event.ccode == CC_SHORT_PACKET));
             if (xfer->status != CC_SUCCESS) {
                 return;
             }
         }
 
-        switch (TRB_TYPE(*trb)) {
-        case TR_SETUP:
-            reported = 0;
-            shortpkt = 0;
-            break;
+        /* a TRB without Chain, and a Setup Stage TRB, end their TD */
+        if (TRB_TYPE(*trb) == TR_SETUP || !(trb->control & TRB_TR_CH)) {
+            shortpkt = false;
+            short_reported = false;
+            ed_parsed = false;
         }
-
     }
 }
 
@@ -1784,11 +1916,22 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
             xfer->mfindex_kick = asap;
         }
     } else {
+        /*
+         * Frame ID holds the frame's low 11 bits, a window of 2048 frames.
+         * A TD is scheduled at most 895 ms ahead (4.11.2.5), so a frame in
+         * the half of the window behind the current frame is late and runs
+         * now, and one in the half ahead is waited for. A late TD used to
+         * be scheduled 2048 frames ahead once it was more than 32 frames
+         * late, or 1 frame late just after the window wrapped.
+         */
         xfer->mfindex_kick = ((xfer->trbs[0].control >> TRB_TR_FRAMEID_SHIFT)
                               & TRB_TR_FRAMEID_MASK) << 3;
         xfer->mfindex_kick |= mfindex & ~0x3fff;
-        if (xfer->mfindex_kick + 0x100 < mfindex) {
+        if (xfer->mfindex_kick + 0x2000 <= mfindex) {
             xfer->mfindex_kick += 0x4000;
+        } else if (xfer->mfindex_kick >= mfindex + 0x2000 &&
+                   xfer->mfindex_kick >= 0x4000) {
+            xfer->mfindex_kick -= 0x4000;
         }
     }
 }
@@ -1868,7 +2011,8 @@ static int xhci_fire_transfer(XHCIState *xhci, XHCITransfer *xfer, XHCIEPContext
 }
 
 static void xhci_kick_ep(XHCIState *xhci, unsigned int slotid,
-                         unsigned int epid, unsigned int streamid)
+                         unsigned int epid, unsigned int streamid,
+                         bool doorbell)
 {
     XHCIEPContext *epctx;
 
@@ -1886,6 +2030,15 @@ static void xhci_kick_ep(XHCIState *xhci, unsigned int slotid,
         return;
     }
 
+    /*
+     * 4.6.9: only a doorbell moves a stopped endpoint back to running. A
+     * device that has data for an endpoint the guest stopped leaves it
+     * stopped: the guest reads the endpoint context after Stop Endpoint
+     * completes and expects it stopped until it rings the doorbell.
+     */
+    if (!doorbell && epctx->state != EP_RUNNING) {
+        return;
+    }
     if (epctx->kick_active) {
         return;
     }
@@ -1980,8 +2133,14 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
     while (1) {
         length = xhci_ring_chain_length(xhci, ring);
         if (length <= 0) {
-            if (epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN) {
-                /* 4.10.3.1 */
+            /*
+             * 4.10.3.1: an isochronous ring found empty is reported once,
+             * when it runs out of TDs, and not again until TDs were queued
+             * and ran out. A doorbell rung on a ring already reported empty
+             * reports nothing: the guest may ring it in answer to the event.
+             */
+            if ((epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN) &&
+                !epctx->iso_empty_reported) {
                 XHCIEvent ev = { ER_TRANSFER };
                 ev.ccode  = epctx->type == ET_ISO_IN ?
                     CC_RING_OVERRUN : CC_RING_UNDERRUN;
@@ -1989,6 +2148,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
                 ev.epid   = epctx->epid;
                 ev.ptr    = epctx->ring.dequeue;
                 xhci_event(xhci, &ev, xhci->slots[epctx->slotid-1].intr);
+                epctx->iso_empty_reported = true;
             }
             break;
         }
@@ -1996,6 +2156,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
         if (xfer == NULL) {
             break;
         }
+        epctx->iso_empty_reported = false;
 
         for (i = 0; i < length; i++) {
             TRBType type;
@@ -2112,8 +2273,7 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
     XHCISlot *slot;
     USBPort *uport;
     USBDevice *dev;
-    dma_addr_t ictx, octx, dcbaap;
-    uint64_t poctx;
+    dma_addr_t ictx, octx;
     uint32_t ictl_ctx[2];
     uint32_t slot_ctx[4];
     uint32_t ep0_ctx[5];
@@ -2122,10 +2282,10 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
 
     assert(slotid >= 1 && slotid <= xhci->numslots);
 
-    dcbaap = xhci_addr64(xhci->dcbaap_low, xhci->dcbaap_high);
-    ldq_le_dma(xhci->as, dcbaap + 8 * slotid, &poctx, MEMTXATTRS_UNSPECIFIED);
+    if (!xhci_read_dcbaa(xhci, slotid, &octx)) {
+        return CC_TRB_ERROR;
+    }
     ictx = xhci_mask64(pictx);
-    octx = xhci_mask64(poctx);
 
     DPRINTF("xhci: input context at "DMA_ADDR_FMT"\n", ictx);
     DPRINTF("xhci: output context at "DMA_ADDR_FMT"\n", octx);
@@ -2409,10 +2569,16 @@ static TRBCCode xhci_reset_slot(XHCIState *xhci, unsigned int slotid)
     return CC_SUCCESS;
 }
 
+/*
+ * The slot a command names, or 0 where it names none that is enabled. Its
+ * completion holds the command's Slot ID either way (6.4.2.2, and 4.6.4 to
+ * 4.6.10 set it before checking the slot).
+ */
 static unsigned int xhci_get_slot(XHCIState *xhci, XHCIEvent *event, XHCITRB *trb)
 {
     unsigned int slotid;
     slotid = (trb->control >> TRB_CR_SLOTID_SHIFT) & TRB_CR_SLOTID_MASK;
+    event->slotid = slotid;
     if (slotid < 1 || slotid > xhci->numslots) {
         DPRINTF("xhci: bad slot id %d\n", slotid);
         event->ccode = CC_TRB_ERROR;
@@ -2490,9 +2656,8 @@ static void xhci_process_commands(XHCIState *xhci)
 {
     XHCITRB trb;
     TRBType type;
-    XHCIEvent event = {ER_COMMAND_COMPLETE, CC_SUCCESS};
     dma_addr_t addr;
-    unsigned int i, slotid = 0, count = 0;
+    unsigned int i, slotid, count = 0;
 
     DPRINTF("xhci_process_commands()\n");
     if (!xhci_running(xhci)) {
@@ -2503,7 +2668,17 @@ static void xhci_process_commands(XHCIState *xhci)
     xhci->crcr_low |= CRCR_CRR;
 
     while ((type = xhci_ring_fetch(xhci, &xhci->cmd_ring, &trb, &addr))) {
-        event.ptr = addr;
+        /*
+         * Each command completes with a Command Completion Event of its own
+         * (6.4.2.2): nothing of the previous command's carries over. Its Slot
+         * ID is the slot the command names, the slot an Enable Slot enabled,
+         * and 0 for No Op, Set LTV, Get Port Bandwidth, Force Event, a
+         * command the xHC does not support and an Enable Slot that finds no
+         * free slot.
+         */
+        XHCIEvent event = { .type = ER_COMMAND_COMPLETE, .ccode = CC_SUCCESS,
+                            .ptr = addr };
+
         switch (type) {
         case CR_ENABLE_SLOT:
             for (i = 0; i < xhci->numslots; i++) {
@@ -2517,6 +2692,7 @@ static void xhci_process_commands(XHCIState *xhci)
             } else {
                 slotid = i+1;
                 event.ccode = xhci_enable_slot(xhci, slotid);
+                event.slotid = slotid;
             }
             break;
         case CR_DISABLE_SLOT:
@@ -2578,6 +2754,20 @@ static void xhci_process_commands(XHCIState *xhci)
                 event.ccode = xhci_reset_slot(xhci, slotid);
             }
             break;
+        case CR_SET_LATENCY_TOLERANCE:
+            /*
+             * 4.6.14: an xHC with LTC set records the host's Best Effort
+             * Latency Tolerance; one without it refuses the command. No LTR
+             * message carries it on: nothing in QEMU receives one.
+             */
+            if (xhci->ltm) {
+                xhci->belt = (trb.control >> 16) & 0xfff;
+                trace_usb_xhci_set_ltv(xhci->belt);
+                event.ccode = CC_SUCCESS;
+            } else {
+                event.ccode = CC_TRB_ERROR;
+            }
+            break;
         case CR_GET_PORT_BANDWIDTH:
             event.ccode = xhci_get_port_bandwidth(xhci, trb.parameter);
             break;
@@ -2599,7 +2789,7 @@ static void xhci_process_commands(XHCIState *xhci)
                 uint32_t val = xhci_nec_challenge(chi, clo);
                 event.length = val & 0xFFFF;
                 event.epid = val >> 16;
-                slotid = val >> 24;
+                event.slotid = val >> 24;
                 event.type = 48; /* NEC reply */
             } else {
                 event.ccode = CC_TRB_ERROR;
@@ -2610,7 +2800,6 @@ static void xhci_process_commands(XHCIState *xhci)
             event.ccode = CC_TRB_ERROR;
             break;
         }
-        event.slotid = slotid;
         xhci_event(xhci, &event, 0);
 
         if (count++ > COMMAND_LIMIT) {
@@ -2727,6 +2916,7 @@ static void xhci_reset(DeviceState *dev)
     xhci->dcbaap_low = 0;
     xhci->dcbaap_high = 0;
     xhci->config = 0;
+    xhci->belt = 0;
 
     for (i = 0; i < xhci->numslots; i++) {
         xhci_disable_slot(xhci, i+1);
@@ -2738,7 +2928,9 @@ static void xhci_reset(DeviceState *dev)
 
     for (i = 0; i < xhci->numintrs; i++) {
         xhci->intr[i].iman = 0;
-        xhci->intr[i].imod = 0;
+        xhci->intr[i].imod = 4000; /* IMODI's default, 1 ms (5.5.2.2) */
+        xhci->intr[i].ipe = false;
+        timer_del(xhci->intr[i].imod_timer);
         xhci->intr[i].erstsz = 0;
         xhci->intr[i].erstba_low = 0;
         xhci->intr[i].erstba_high = 0;
@@ -2780,12 +2972,18 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
         } else {
             ret = 0x00080001 | (xhci->max_pstreams_mask << 12);
         }
+        if (xhci->ltm) {
+            ret |= HCCP1_LTC;
+        }
         break;
     case 0x14: /* DBOFF */
         ret = OFF_DOORBELL;
         break;
     case 0x18: /* RTSOFF */
         ret = OFF_RUNTIME;
+        break;
+    case 0x1c: /* HCCPARAMS2 from xHCI 1.1 on, reserved before */
+        ret = 0; /* none of its capabilities */
         break;
 
     /* extended capabilities */
@@ -3071,7 +3269,7 @@ static uint64_t xhci_runtime_read(void *ptr, hwaddr reg,
             ret = intr->iman;
             break;
         case 0x04: /* IMOD */
-            ret = intr->imod;
+            ret = (xhci_imodc(intr) << 16) | intr->imod;
             break;
         case 0x08: /* ERSTSZ */
             ret = intr->erstsz;
@@ -3127,8 +3325,16 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
         intr->iman |= val & IMAN_IE;
         xhci_intr_update(xhci, v);
         break;
-    case 0x04: /* IMOD */
-        intr->imod = val;
+    case 0x04: /* IMOD: IMODI, and IMODC, which software may set */
+        intr->imod = val & 0xffff;
+        trace_usb_xhci_imod(v, intr->imod, val >> 16);
+        if (val >> 16) {
+            timer_mod(intr->imod_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      (int64_t)(val >> 16) * IMOD_TICK_NS);
+        } else {
+            timer_del(intr->imod_timer);
+            xhci_intr_raise(xhci, v);
+        }
         break;
     case 0x08: /* ERSTSZ */
         intr->erstsz = val & 0xffff;
@@ -3150,14 +3356,18 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
             intr->erdp_low &= ~ERDP_EHB;
         }
         intr->erdp_low = (val & ~ERDP_EHB) | (intr->erdp_low & ERDP_EHB);
-        if (val & ERDP_EHB) {
+        {
             dma_addr_t erdp = xhci_addr64(intr->erdp_low, intr->erdp_high);
             unsigned int dp_idx = (erdp - intr->er_start) / TRB_SIZE;
+            /* the ring is empty: no event awaits (4.17.5) */
             if (erdp >= intr->er_start &&
                 erdp < (intr->er_start + TRB_SIZE * intr->er_size) &&
-                dp_idx != intr->er_ep_idx) {
-                xhci_intr_raise(xhci, v);
+                dp_idx == intr->er_ep_idx) {
+                intr->ipe = false;
             }
+        }
+        if (val & ERDP_EHB) {
+            xhci_intr_raise(xhci, v);
         }
         break;
     case 0x1c: /* ERDP high */
@@ -3207,7 +3417,7 @@ static void xhci_doorbell_write(void *ptr, hwaddr reg,
             DPRINTF("xhci: bad doorbell %d write: 0x%x\n",
                     (int)reg, (uint32_t)val);
         } else {
-            xhci_kick_ep(xhci, reg, epid, streamid);
+            xhci_kick_ep(xhci, reg, epid, streamid, true);
         }
     }
 }
@@ -3260,49 +3470,73 @@ static const MemoryRegionOps xhci_doorbell_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+static bool xhci_engage_reentrancy_guard(XHCIState *xhci)
+{
+    bool prev_engaged = xhci->parent.mem_reentrancy_guard.engaged_in_io;
+
+    xhci->parent.mem_reentrancy_guard.engaged_in_io = true;
+    return prev_engaged;
+}
+
+static void xhci_restore_reentrancy_guard(XHCIState *xhci, bool engaged)
+{
+    xhci->parent.mem_reentrancy_guard.engaged_in_io = engaged;
+}
+
 static void xhci_attach(USBPort *usbport)
 {
     XHCIState *xhci = usbport->opaque;
     XHCIPort *port = xhci_lookup_port(xhci, usbport);
+    bool prev_engaged = xhci_engage_reentrancy_guard(xhci);
 
     xhci_port_update(port, 0);
+    xhci_restore_reentrancy_guard(xhci, prev_engaged);
 }
 
 static void xhci_detach(USBPort *usbport)
 {
     XHCIState *xhci = usbport->opaque;
     XHCIPort *port = xhci_lookup_port(xhci, usbport);
+    bool prev_engaged = xhci_engage_reentrancy_guard(xhci);
 
     xhci_detach_slot(xhci, usbport);
     xhci_port_update(port, 1);
+    xhci_restore_reentrancy_guard(xhci, prev_engaged);
 }
 
 static void xhci_wakeup(USBPort *usbport)
 {
     XHCIState *xhci = usbport->opaque;
     XHCIPort *port = xhci_lookup_port(xhci, usbport);
+    bool prev_engaged;
 
     assert(port);
     if (get_field(port->portsc, PORTSC_PLS) != PLS_U3) {
         return;
     }
+    prev_engaged = xhci_engage_reentrancy_guard(xhci);
     set_field(&port->portsc, PLS_RESUME, PORTSC_PLS);
     xhci_port_notify(port, PORTSC_PLC);
+    xhci_restore_reentrancy_guard(xhci, prev_engaged);
 }
 
 static void xhci_complete(USBPort *port, USBPacket *packet)
 {
     XHCITransfer *xfer = container_of(packet, XHCITransfer, packet);
+    XHCIState *xhci = xfer->epctx->xhci;
+    bool prev_engaged;
 
     if (packet->status == USB_RET_REMOVE_FROM_QUEUE) {
         xhci_ep_nuke_one_xfer(xfer, 0);
         return;
     }
+    prev_engaged = xhci_engage_reentrancy_guard(xhci);
     xhci_try_complete_packet(xfer);
     xhci_kick_epctx(xfer->epctx, xfer->streamid);
     if (xfer->complete) {
         xhci_ep_free_xfer(xfer);
     }
+    xhci_restore_reentrancy_guard(xhci, prev_engaged);
 }
 
 static void xhci_child_detach(USBPort *uport, USBDevice *child)
@@ -3354,6 +3588,7 @@ static void xhci_wakeup_endpoint(USBBus *bus, USBEndpoint *ep,
 {
     XHCIState *xhci = container_of(bus, XHCIState, bus);
     int slotid;
+    bool prev_engaged;
 
     DPRINTF("%s\n", __func__);
     slotid = ep->dev->addr;
@@ -3362,7 +3597,9 @@ static void xhci_wakeup_endpoint(USBBus *bus, USBEndpoint *ep,
         DPRINTF("%s: oops, no slot for dev %d\n", __func__, ep->dev->addr);
         return;
     }
-    xhci_kick_ep(xhci, slotid, xhci_find_epid(ep), stream);
+    prev_engaged = xhci_engage_reentrancy_guard(xhci);
+    xhci_kick_ep(xhci, slotid, xhci_find_epid(ep), stream, false);
+    xhci_restore_reentrancy_guard(xhci, prev_engaged);
 }
 
 static USBBusOps xhci_bus_ops = {
@@ -3386,6 +3623,8 @@ static void usb_xhci_init(XHCIState *xhci)
     xhci->numports = xhci->numports_2 + xhci->numports_3;
 
     usb_bus_new(&xhci->bus, sizeof(xhci->bus), &xhci_bus_ops, xhci->hostOpaque);
+    /* a NAKed isochronous TD waits in epctx->retry for its endpoint's wakeup */
+    xhci->bus.iso_nak_retry = true;
 
     for (i = 0; i < usbports; i++) {
         speedmask = 0;
@@ -3444,6 +3683,12 @@ static void usb_xhci_realize(DeviceState *dev, Error **errp)
 
     usb_xhci_init(xhci);
     xhci->mfwrap_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xhci_mfwrap_timer, xhci);
+    for (i = 0; i < xhci->numintrs; i++) {
+        xhci->intr[i].xhci = xhci;
+        xhci->intr[i].imod_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                                xhci_imod_timer,
+                                                &xhci->intr[i]);
+    }
 
     memory_region_init(&xhci->mem, OBJECT(dev), "xhci", XHCI_LEN_REGS);
     memory_region_init_io(&xhci->mem_cap, OBJECT(dev), &xhci_cap_ops, xhci,
@@ -3485,6 +3730,9 @@ static void usb_xhci_unrealize(DeviceState *dev)
         timer_free(xhci->mfwrap_timer);
         xhci->mfwrap_timer = NULL;
     }
+    for (i = 0; i < xhci->numintrs; i++) {
+        g_clear_pointer(&xhci->intr[i].imod_timer, timer_free);
+    }
 
     memory_region_del_subregion(&xhci->mem, &xhci->mem_cap);
     memory_region_del_subregion(&xhci->mem, &xhci->mem_oper);
@@ -3504,24 +3752,21 @@ static int usb_xhci_post_load(void *opaque, int version_id)
     XHCIState *xhci = opaque;
     XHCISlot *slot;
     XHCIEPContext *epctx;
-    dma_addr_t dcbaap, pctx;
+    dma_addr_t pctx;
     uint32_t slot_ctx[4];
     uint32_t ep_ctx[5];
     int slotid, epid, state;
-    uint64_t addr;
-
-    dcbaap = xhci_addr64(xhci->dcbaap_low, xhci->dcbaap_high);
 
     for (slotid = 1; slotid <= xhci->numslots; slotid++) {
         slot = &xhci->slots[slotid-1];
         if (!slot->addressed) {
             continue;
         }
-        ldq_le_dma(xhci->as, dcbaap + 8 * slotid, &addr, MEMTXATTRS_UNSPECIFIED);
-        slot->ctx = xhci_mask64(addr);
-
-        xhci_dma_read_u32s(xhci, slot->ctx, slot_ctx, sizeof(slot_ctx));
-        slot->uport = xhci_lookup_uport(xhci, slot_ctx);
+        slot->uport = NULL;
+        if (xhci_read_dcbaa(xhci, slotid, &slot->ctx)) {
+            xhci_dma_read_u32s(xhci, slot->ctx, slot_ctx, sizeof(slot_ctx));
+            slot->uport = xhci_lookup_uport(xhci, slot_ctx);
+        }
         if (!slot->uport) {
             /* should not happen, but may trigger on guest bugs */
             slot->enabled = 0;
@@ -3599,9 +3844,32 @@ static bool xhci_er_full(void *opaque, int version_id)
     return false;
 }
 
+static bool xhci_intr_moderation_needed(void *opaque)
+{
+    XHCIInterrupter *intr = opaque;
+
+    return intr->ipe || timer_pending(intr->imod_timer);
+}
+
+static const VMStateDescription vmstate_xhci_intr_moderation = {
+    .name = "xhci-intr/moderation",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = xhci_intr_moderation_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(ipe, XHCIInterrupter),
+        VMSTATE_TIMER_PTR(imod_timer, XHCIInterrupter),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_xhci_intr = {
     .name = "xhci-intr",
     .version_id = 1,
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_xhci_intr_moderation,
+        NULL
+    },
     .fields = (const VMStateField[]) {
         /* registers */
         VMSTATE_UINT32(iman,          XHCIInterrupter),
@@ -3631,10 +3899,32 @@ static const VMStateDescription vmstate_xhci_intr = {
     }
 };
 
+static bool xhci_belt_needed(void *opaque)
+{
+    XHCIState *xhci = opaque;
+
+    return xhci->belt != 0;
+}
+
+static const VMStateDescription vmstate_xhci_belt = {
+    .name = "xhci-core/belt",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = xhci_belt_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(belt, XHCIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_xhci = {
     .name = "xhci-core",
     .version_id = 1,
     .post_load = usb_xhci_post_load,
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_xhci_belt,
+        NULL
+    },
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_VARRAY_UINT32(ports, XHCIState, numports, 1,
                                      vmstate_xhci_port, XHCIPort),
