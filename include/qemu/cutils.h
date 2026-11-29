@@ -175,6 +175,18 @@ int qemu_strtosz_metric(const char *nptr, const char **end, uint64_t *result);
 char *size_to_str(uint64_t val);
 
 /**
+ * qemu_linux_release_meets_floor:
+ * @release: a Linux kernel release, as uname(2) gives it ("7.3.3-1-cachyos")
+ *
+ * Returns: whether @release's leading "MAJOR.MINOR" is 7.2 or later, the
+ * oldest Linux the reims-graphics device runs on; false where @release does
+ * not start with two numbers and a dot between them. Before 7.2 a udmabuf
+ * over large pages is malformed, and an AMD GPU's import of it is bound to
+ * the wrong pages (reims-vgpu issue 185).
+ */
+bool qemu_linux_release_meets_floor(const char *release);
+
+/**
  * freq_to_str:
  * @freq_hz: frequency to stringify
  *

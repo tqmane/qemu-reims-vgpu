@@ -620,8 +620,8 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
         return;
     }
 
-    /* Reset hypervisor-owned TSC deadline. */
-    if (level == WHPX_LEVEL_RESET_STATE) {
+    /* Reset hypervisor-owned TSC deadline, where Hyper-V has the register. */
+    if (level == WHPX_LEVEL_RESET_STATE && !whpx->tsc_deadline_refused) {
         WHV_REGISTER_VALUE tsc_deadline = {};
 
         whpx_set_reg(cpu, WHvX64RegisterTscDeadline, tsc_deadline);
@@ -742,7 +742,7 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
         vcxt.values[idx++].Reg64 = env->pat;
         assert(whpx_register_names[idx] == WHvX64RegisterSysenterCs);
         vcxt.values[idx++].Reg64 = env->sysenter_cs;
-        /* An AMD host keeps 32 bits of them (whpx_access_msr) */
+        /* An AMD host keeps 32 bits of them (whpx_sysenter_msr) */
         assert(whpx_register_names[idx] == WHvX64RegisterSysenterEip);
         vcxt.values[idx++].Reg64 = is_host_cpu_intel() ?
             env->sysenter_eip : (uint32_t)env->sysenter_eip;
@@ -1451,78 +1451,34 @@ static target_ulong read_cr(CPUState *cpu, int cr)
 }
 
 /*
- * Keep Intel guest MSRs that Hyper-V answers with #GP on AMD hosts, and keep
- * 64-bit SYSENTER_ESP/_EIP in env while syncing the low 32 bits to Hyper-V on
- * non-Intel hosts (upstream 4025704118 / f56d36ff50).
+ * The SYSENTER MSRs of a guest whose CPU model is Intel's, on an AMD host.
+ * Intel's IA32_SYSENTER_ESP and _EIP hold 64 bits, AMD's 32, and Hyper-V on
+ * an AMD host answers a guest's write of an address above 4 GiB with #GP:
+ * macOS writes its kernel's sysenter entry there at boot and panicked
+ * ("Kernel trap ... type = 13", wrmsr of 0x176). With intercept-msr-gp the
+ * #GP reaches QEMU, which gives Hyper-V the low 32 bits and keeps all 64 in
+ * the CPU's state. Those answer only a read that faults as well, and only
+ * until the vCPU's next full register read (whpx_get_registers), which takes
+ * Hyper-V's 32 bits; a read Hyper-V answers itself gives the low 32. A 64-bit
+ * guest never executes SYSENTER, which it would reach through them.
  */
-static bool whpx_access_msr(CPUState *cs, uint32_t msr, bool write,
-                            uint64_t *value)
+static bool whpx_sysenter_msr(CPUState *cs, uint32_t msr, uint64_t **slot,
+                              WHV_REGISTER_NAME *name)
 {
     CPUX86State *env = &X86_CPU(cs)->env;
 
     switch (msr) {
-    case MSR_CORE_THREAD_COUNT:
-        if (write) {
-            return false;
-        }
-        *value = cpu_x86_get_msr_core_thread_count(env_archcpu(env));
-        break;
-    case MSR_IA32_SYSENTER_CS:
-        if (write) {
-            env->sysenter_cs = *value;
-        } else {
-            *value = env->sysenter_cs;
-        }
-        break;
     case MSR_IA32_SYSENTER_ESP:
-        if (write) {
-            WHV_REGISTER_NAME name = WHvX64RegisterSysenterEsp;
-            WHV_REGISTER_VALUE reg = {
-                .Reg64 = is_host_cpu_intel() ? *value : (uint32_t)*value,
-            };
-            env->sysenter_esp = *value;
-            whp_dispatch.WHvSetVirtualProcessorRegisters(
-                whpx_global.partition, cs->cpu_index, &name, 1, &reg);
-        } else {
-            *value = env->sysenter_esp;
-        }
-        break;
+        *slot = &env->sysenter_esp;
+        *name = WHvX64RegisterSysenterEsp;
+        return true;
     case MSR_IA32_SYSENTER_EIP:
-        if (write) {
-            WHV_REGISTER_NAME name = WHvX64RegisterSysenterEip;
-            WHV_REGISTER_VALUE reg = {
-                .Reg64 = is_host_cpu_intel() ? *value : (uint32_t)*value,
-            };
-            env->sysenter_eip = *value;
-            whp_dispatch.WHvSetVirtualProcessorRegisters(
-                whpx_global.partition, cs->cpu_index, &name, 1, &reg);
-        } else {
-            *value = env->sysenter_eip;
-        }
-        break;
-    case MSR_IA32_MISC_ENABLE:
-        if (write) {
-            env->msr_ia32_misc_enable = *value;
-        } else {
-            *value = env->msr_ia32_misc_enable;
-        }
-        break;
-    case MSR_IA32_FEATURE_CONTROL:
-        if (write) {
-            env->msr_ia32_feature_control = *value;
-        } else {
-            *value = env->msr_ia32_feature_control;
-        }
-        break;
-    case 0xce: /* MSR_PLATFORM_INFO */
-        if (!write) {
-            *value = 0;
-        }
-        break;
+        *slot = &env->sysenter_eip;
+        *name = WHvX64RegisterSysenterEip;
+        return true;
     default:
         return false;
     }
-    return true;
 }
 
 static bool whpx_simulate_rdmsr(CPUState *cs)
@@ -1531,8 +1487,37 @@ static bool whpx_simulate_rdmsr(CPUState *cs)
     CPUX86State *env = &cpu->env;
     uint32_t msr = ECX(env);
     uint64_t val = 0;
+    uint64_t *slot;
+    WHV_REGISTER_NAME name;
 
-    if (!whpx_access_msr(cs, msr, false, &val)) {
+    if (whpx_sysenter_msr(cs, msr, &slot, &name)) {
+        RAX(env) = (uint32_t)*slot;
+        RDX(env) = (uint32_t)(*slot >> 32);
+        return 0;
+    }
+
+    /*
+     * Intel's MSRs that Hyper-V on an AMD host answers with #GP, kept here
+     * as KVM keeps them for an Intel guest: macOS reads MISC_ENABLE at boot
+     * (commpage_post_ucode_update) and panicked on the #GP.
+     */
+    switch (msr) {
+    case MSR_CORE_THREAD_COUNT:
+        val = cpu_x86_get_msr_core_thread_count(env_archcpu(env));
+        break;
+    case MSR_IA32_SYSENTER_CS:
+        val = env->sysenter_cs;
+        break;
+    case MSR_IA32_MISC_ENABLE:
+        val = env->msr_ia32_misc_enable;
+        break;
+    case MSR_IA32_FEATURE_CONTROL:
+        val = env->msr_ia32_feature_control;
+        break;
+    case 0xce: /* MSR_PLATFORM_INFO */
+        val = 0;
+        break;
+    default:
         error_report("WHPX: unknown msr 0x%x", msr);
         x86_emul_raise_exception(&X86_CPU(cpu)->env, EXCP0D_GPF, 0);
         return 1;
@@ -1550,8 +1535,34 @@ static bool whpx_simulate_wrmsr(CPUState *cs)
     CPUX86State *env = &cpu->env;
     uint32_t msr = ECX(env);
     uint64_t data = ((uint64_t)EDX(env) << 32) | EAX(env);
+    uint64_t *slot;
+    WHV_REGISTER_NAME name;
 
-    if (!whpx_access_msr(cs, msr, true, &data)) {
+    if (whpx_sysenter_msr(cs, msr, &slot, &name)) {
+        WHV_REGISTER_VALUE reg = {
+            .Reg64 = is_host_cpu_intel() ? data : (uint32_t)data,
+        };
+
+        *slot = data;
+        whp_dispatch.WHvSetVirtualProcessorRegisters(whpx_global.partition,
+                                                     cs->cpu_index, &name, 1,
+                                                     &reg);
+        return 0;
+    }
+
+    switch (msr) {
+    case MSR_IA32_SYSENTER_CS:
+        env->sysenter_cs = data;
+        break;
+    case MSR_IA32_MISC_ENABLE:
+        env->msr_ia32_misc_enable = data;
+        break;
+    case MSR_IA32_FEATURE_CONTROL:
+        env->msr_ia32_feature_control = data;
+        break;
+    case 0xce: /* MSR_PLATFORM_INFO */
+        break;
+    default:
         error_report("WHPX: unknown msr 0x%x val %llx", msr, data);
         x86_emul_raise_exception(&X86_CPU(cpu)->env, EXCP0D_GPF, 0);
         return 1;
@@ -1631,6 +1642,10 @@ uint32_t whpx_get_supported_cpuid(uint32_t func, uint32_t idx, int reg)
         ecx |= CPUID_EXT_X2APIC;
         ecx |= CPUID_EXT_HYPERVISOR;
         edx |= CPUID_HT;
+        /* A timer the guest could not arm (whpx_tsc_deadline_refused) */
+        if (whpx_global.tsc_deadline_refused) {
+            ecx &= ~CPUID_EXT_TSC_DEADLINE_TIMER;
+        }
     }
 
     switch (reg) {
@@ -2245,12 +2260,12 @@ static void whpx_vcpu_pre_run(CPUState *cpu)
      * PIC's injection are kernel-irqchip=off's or wait for CPU_INTERRUPT_HARD.
      * So the vCPU goes on without the BQL, as kvm_arch_pre_run does with
      * KVM's in-kernel irqchip, and an exit (an MMIO write to a lockless
-     * region) does not wait for the BQL's holder: a PNG screendump held it
-     * for about 120 ms in png_save. A request raised after this check kicks
-     * the vCPU (cpu_interrupt, qemu_cpu_kick, whpx_vcpu_kick: the cancel of
-     * its run), which brings it back here; a request raised between the
-     * bql_unlock below and the run always had that window, and the
-     * exit_request kick before the run relies on the same cancel.
+     * region) does not wait for the BQL's holder. A request raised after
+     * this check kicks the vCPU (cpu_interrupt, qemu_cpu_kick,
+     * whpx_vcpu_kick: the cancel of its run), which brings it back here; a
+     * request raised between the bql_unlock below and the run always had
+     * that window, and the exit_request kick before the run relies on the
+     * same cancel.
      */
     if (whpx_irqchip_in_kernel() &&
         !cpu_test_interrupt(cpu, CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI |
@@ -3296,6 +3311,43 @@ void whpx_arch_accel_class_init(ObjectClass *oc)
         "Separate security domain");
 }
 
+/*
+ * Whether Hyper-V refuses the TSC deadline timer's register, asked as the
+ * reset of each vCPU sets it (whpx_set_registers), of a vCPU made for the
+ * question before any other. Hyper-V on a Ryzen 5 5600G refused it
+ * (hr=c0350005) while its CPUID offered the timer, and a macOS guest, whose
+ * kernel arms the TSC deadline timer where CPUID offers one, waited at boot
+ * for interrupts that never came; with the CPU model's tsc-deadline dropped
+ * it took the local APIC's timer and booted (measured on that host,
+ * 2026-11-16). Where the register is refused, the leaf the host supports
+ * offers no TSC deadline timer (whpx_get_supported_cpuid), so the CPU model's
+ * tsc-deadline is filtered out as any feature the host lacks is, and with
+ * "check" QEMU says so. KVM likewise offers the timer only where its own
+ * capability says it has one (KVM_CAP_TSC_DEADLINE_TIMER). Where the vCPU
+ * cannot be made, the timer is offered as before.
+ */
+static bool whpx_tsc_deadline_refused(void)
+{
+    WHV_REGISTER_NAME name = WHvX64RegisterTscDeadline;
+    WHV_REGISTER_VALUE value = {};
+    HRESULT hr;
+
+    hr = whp_dispatch.WHvCreateVirtualProcessor(whpx_global.partition, 0, 0);
+    if (FAILED(hr)) {
+        return false;
+    }
+    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(whpx_global.partition,
+                                                      0, &name, 1, &value);
+    whp_dispatch.WHvDeleteVirtualProcessor(whpx_global.partition, 0);
+    if (FAILED(hr)) {
+        warn_report("WHPX: Hyper-V refuses the TSC deadline timer's register,"
+                    " hr=%08lx: the guest is offered no TSC deadline timer",
+                    hr);
+        return true;
+    }
+    return false;
+}
+
 int whpx_accel_init(AccelState *as, MachineState *ms)
 {
     struct whpx_state *whpx;
@@ -3327,7 +3379,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
         goto error;
     }
 
-    /* On an AMD host, for an Intel guest's SYSENTER MSRs (whpx_access_msr) */
+    /* On an AMD host, for an Intel guest's SYSENTER MSRs (whpx_sysenter_msr) */
     if (!whpx->intercept_msr_gp_given) {
         whpx->intercept_msr_gp = !is_host_cpu_intel();
     }
@@ -3666,6 +3718,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
         ret = -EINVAL;
         goto error;
     }
+
+    whpx->tsc_deadline_refused = whpx_tsc_deadline_refused();
 
     whpx_memory_init();
     whpx_init_emu();

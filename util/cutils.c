@@ -52,6 +52,22 @@
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 
+bool qemu_linux_release_meets_floor(const char *release)
+{
+    unsigned long maj, min;
+    char *end;
+
+    if (!release || !qemu_isdigit(release[0])) {
+        return false;
+    }
+    maj = strtoul(release, &end, 10);
+    if (end[0] != '.' || !qemu_isdigit(end[1])) {
+        return false;
+    }
+    min = strtoul(end + 1, &end, 10);
+    return maj > 7 || (maj == 7 && min >= 2);
+}
+
 void strpadcpy(char *buf, int buf_size, const char *str, char pad)
 {
     size_t len = strnlen(str, buf_size);

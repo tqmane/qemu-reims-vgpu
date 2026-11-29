@@ -53,6 +53,11 @@ struct whpx_state {
     bool intercept_msr_gp;
     /* intercept-msr-gp was given on or off, not left to the host's vendor */
     bool intercept_msr_gp_given;
+    /*
+     * Hyper-V refuses the TSC deadline timer's register, so the guest is
+     * offered no TSC deadline timer (whpx_tsc_deadline_refused)
+     */
+    bool tsc_deadline_refused;
 };
 
 extern struct whpx_state whpx_global;
@@ -121,6 +126,11 @@ void whpx_apic_get(APICCommonState *s);
         (WHV_PARTITION_HANDLE Partition, UINT32 VpIndex, \
         WHV_VIRTUAL_PROCESSOR_STATE_TYPE StateType, PVOID Buffer, \
         UINT32 BufferSizeInBytes)) \
+  X(HRESULT, WHvAdviseGpaRange, \
+        (WHV_PARTITION_HANDLE Partition, \
+        const WHV_MEMORY_RANGE_ENTRY *GpaRanges, UINT32 GpaRangesCount, \
+        WHV_ADVISE_GPA_RANGE_CODE Advice, const VOID *AdviceBuffer, \
+        UINT32 AdviceBufferSizeInBytes)) \
   LIST_WINHVPLATFORM_FUNCTIONS_SUPPLEMENTAL_ARCH(X)
 
 #define WHP_DEFINE_TYPE(return_type, function_name, signature) \

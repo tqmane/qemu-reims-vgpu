@@ -56,6 +56,7 @@
 #include "system/tcg.h"
 #include "target/arm/gtimer.h"
 #include "target/arm/cpu.h"
+#include "target/arm/internals.h"
 #include "target/arm/kvm_arm.h"
 
 struct VMAppleMachineState {
@@ -74,6 +75,9 @@ struct VMAppleMachineState {
     MemoryRegion ecam_alias;
     uint64_t uuid;
     char *tablet;
+    /* The room past RAM (vmapple_pool_room) */
+    uint64_t pool_room_base;
+    uint64_t pool_room_size;
 };
 
 #define TYPE_VMAPPLE_MACHINE   MACHINE_TYPE_NAME("vmapple")
@@ -81,6 +85,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(VMAppleMachineState, VMAPPLE_MACHINE)
 
 /* Number of external interrupt lines to configure the GIC with */
 #define NUM_IRQS 256
+
+/* The most guest physical address bits the machine asks of HVF */
+#define VMAPPLE_PHYS_BITS 40
 
 enum {
     VMAPPLE_FIRMWARE,
@@ -480,6 +487,32 @@ static void vmapple_reset(void *opaque)
     cpu_set_pc(first_cpu, base);
 }
 
+/*
+ * The room past RAM that a device may map memory into once the guest runs,
+ * reims-graphics-pci's Shared pool: from the end of RAM, rounded up to 1 GiB,
+ * to the end of the guest's physical addresses, in whole GiB. The machine
+ * places nothing past RAM, and the firmware tells macOS of RAM alone. The
+ * bits are the CPU's PARange, at most VMAPPLE_PHYS_BITS, which macOS's
+ * kernel maps; under HVF that is the VM's IPA size
+ * (vmapple_get_physical_address_range), and under KVM it is at most the
+ * VM's, KVM's maximum (the machine asks KVM for no other size).
+ */
+static void vmapple_pool_room(VMAppleMachineState *vms, MachineState *machine)
+{
+    hwaddr base = ROUND_UP(vms->memmap[VMAPPLE_MEM].base + machine->ram_size,
+                           GiB);
+    unsigned int bits = MIN(VMAPPLE_PHYS_BITS, arm_pamax(ARM_CPU(first_cpu)));
+    uint64_t end;
+    bool fixed_ipa;
+
+    if (kvm_enabled()) {
+        bits = MIN(bits, kvm_arm_get_max_vm_ipa_size(machine, &fixed_ipa));
+    }
+    end = 1ULL << bits;
+    vms->pool_room_base = base;
+    vms->pool_room_size = end > base ? QEMU_ALIGN_DOWN(end - base, GiB) : 0;
+}
+
 static void mach_vmapple_init(MachineState *machine)
 {
     VMAppleMachineState *vms = VMAPPLE_MACHINE(machine);
@@ -594,6 +627,7 @@ static void mach_vmapple_init(MachineState *machine)
 
     memory_region_add_subregion(sysmem, vms->memmap[VMAPPLE_MEM].base,
                                 machine->ram);
+    vmapple_pool_room(vms, machine);
 
     create_gic(vms, sysmem);
     create_gicv2m(vms);
@@ -663,6 +697,31 @@ static const CPUArchIdList *vmapple_possible_cpu_arch_ids(MachineState *ms)
     return ms->possible_cpus;
 }
 
+/*
+ * The guest's physical address bits under HVF: VMAPPLE_PHYS_BITS, or the
+ * most the hypervisor gives where that is fewer. HVF's default is 36 bits,
+ * 64 GiB, which RAM from 4 GiB fills quickly; macOS's kernel maps physical
+ * addresses of up to 40 bits (its TCR_EL1.IPS), so the guest reaches all of
+ * a 40-bit space. HVF gives the guest the size chosen as its
+ * ID_AA64MMFR0_EL1.PARange. Fails, as virt's does, where RAM ends past the
+ * bits the hypervisor gives.
+ */
+static int vmapple_get_physical_address_range(MachineState *ms,
+                                              int default_ipa_size,
+                                              int max_ipa_size)
+{
+    hwaddr ram_end = memmap[VMAPPLE_MEM].base + ms->ram_size;
+    int bits = MIN(VMAPPLE_PHYS_BITS, max_ipa_size);
+
+    if (ram_end > 1ULL << bits) {
+        error_report("vmapple: RAM ending at 0x%" HWADDR_PRIx " needs more "
+                     "than the %d bits of guest physical address the "
+                     "hypervisor gives", ram_end, bits);
+        return -1;
+    }
+    return bits;
+}
+
 static bool vmapple_get_vgic_bases(const MachineState *ms,
                                    uint64_t *dist_base, uint64_t *redist_base)
 {
@@ -684,6 +743,7 @@ static GlobalProperty vmapple_compat_defaults[] = {
      * capabilities are linked from high offsets to low.
      */
     { "virtio-net-pci-base", "x-ascending-capabilities", "on" },
+    { "virtio-sound-pci", "x-ascending-capabilities", "on" },
     /*
      * macOS's virtio-net driver can miss the completion of its first control
      * command, which QEMU gives before the driver waits for it, and the
@@ -747,6 +807,7 @@ static void vmapple_machine_class_init(ObjectClass *oc, const void *data)
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("max");
     mc->get_default_cpu_node_id = vmapple_get_default_cpu_node_id;
     mc->get_vgic_bases = vmapple_get_vgic_bases;
+    mc->get_physical_address_range = vmapple_get_physical_address_range;
     mc->default_ram_id = "mach-vmapple.ram";
     mc->desc = "Apple aarch64 Virtual Machine";
 
@@ -776,6 +837,16 @@ static void vmapple_instance_init(Object *obj)
     object_property_add_uint64_ptr(obj, "uuid", &vms->uuid,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "uuid", "Machine UUID (SDOM)");
+    object_property_add_uint64_ptr(obj, "x-pool-room-base",
+                                   &vms->pool_room_base, OBJ_PROP_FLAG_READ);
+    object_property_set_description(obj, "x-pool-room-base",
+                                    "Where the room past RAM for a device's "
+                                    "pool starts (read-only)");
+    object_property_add_uint64_ptr(obj, "x-pool-room-size",
+                                   &vms->pool_room_size, OBJ_PROP_FLAG_READ);
+    object_property_set_description(obj, "x-pool-room-size",
+                                    "The size of the room past RAM for a "
+                                    "device's pool, 0 for none (read-only)");
 }
 
 static void vmapple_instance_finalize(Object *obj)
