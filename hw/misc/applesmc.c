@@ -167,7 +167,6 @@ static void applesmc_io_data_write(void *opaque, hwaddr addr, uint64_t val,
 {
     AppleSMCState *s = opaque;
     const struct AppleSMCData *d;
-    uint32_t index;
 
     smc_debug("DATA received: 0x%02x\n", (uint8_t)val);
     switch (s->cmd) {
@@ -218,34 +217,6 @@ static void applesmc_io_data_write(void *opaque, hwaddr addr, uint64_t val,
             }
         }
         s->read_pos++;
-        break;
-    case APPLESMC_GET_KEY_BY_INDEX_CMD:
-        /* a big-endian index of 4 bytes, with no length byte after it */
-        if ((s->status & 0x0f) == APPLESMC_ST_CMD_DONE || s->read_pos == 4) {
-            break;
-        }
-        s->key[s->read_pos++] = val;
-        s->status = APPLESMC_ST_ACK;
-        if (s->read_pos < 4) {
-            break;
-        }
-        /* Every registered key in sorted order, matching #KEY and applesmc-test. */
-        index = ldl_be_p(s->key);
-        QLIST_FOREACH(d, &s->data_def, node) {
-            if (index-- == 0) {
-                break;
-            }
-        }
-        if (d != NULL) {
-            memcpy(s->data, d->key, 4);
-            s->data_len = 4;
-            s->data_pos = 0;
-            s->status = APPLESMC_ST_ACK | APPLESMC_ST_DATA_READY;
-            s->status_1e = APPLESMC_ST_CMD_DONE;
-        } else {
-            s->status = APPLESMC_ST_CMD_DONE;
-            s->status_1e = APPLESMC_ST_1E_BAD_INDEX;
-        }
         break;
     default:
         s->status = APPLESMC_ST_CMD_DONE;

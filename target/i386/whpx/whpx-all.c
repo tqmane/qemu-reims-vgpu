@@ -1481,19 +1481,27 @@ static bool whpx_sysenter_msr(CPUState *cs, uint32_t msr, uint64_t **slot,
     }
 }
 
-static bool whpx_simulate_rdmsr(CPUState *cs)
+static bool whpx_access_msr(CPUState *cs, uint32_t msr, bool write,
+                            uint64_t *value)
 {
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
-    uint32_t msr = ECX(env);
-    uint64_t val = 0;
     uint64_t *slot;
     WHV_REGISTER_NAME name;
 
     if (whpx_sysenter_msr(cs, msr, &slot, &name)) {
-        RAX(env) = (uint32_t)*slot;
-        RDX(env) = (uint32_t)(*slot >> 32);
-        return 0;
+        if (write) {
+            WHV_REGISTER_VALUE reg = {
+                .Reg64 = is_host_cpu_intel() ? *value : (uint32_t)*value,
+            };
+
+            *slot = *value;
+            whp_dispatch.WHvSetVirtualProcessorRegisters(
+                whpx_global.partition, cs->cpu_index, &name, 1, &reg);
+        } else {
+            *value = *slot;
+        }
+        return true;
     }
 
     /*
@@ -1503,23 +1511,51 @@ static bool whpx_simulate_rdmsr(CPUState *cs)
      */
     switch (msr) {
     case MSR_CORE_THREAD_COUNT:
-        val = cpu_x86_get_msr_core_thread_count(env_archcpu(env));
-        break;
+        if (write) {
+            return false;
+        }
+        *value = cpu_x86_get_msr_core_thread_count(env_archcpu(env));
+        return true;
     case MSR_IA32_SYSENTER_CS:
-        val = env->sysenter_cs;
-        break;
+        if (write) {
+            env->sysenter_cs = *value;
+        } else {
+            *value = env->sysenter_cs;
+        }
+        return true;
     case MSR_IA32_MISC_ENABLE:
-        val = env->msr_ia32_misc_enable;
+        slot = &env->msr_ia32_misc_enable;
         break;
     case MSR_IA32_FEATURE_CONTROL:
-        val = env->msr_ia32_feature_control;
+        slot = &env->msr_ia32_feature_control;
         break;
     case 0xce: /* MSR_PLATFORM_INFO */
-        val = 0;
-        break;
+        if (!write) {
+            *value = 0;
+        }
+        return true;
     default:
+        return false;
+    }
+
+    if (write) {
+        *slot = *value;
+    } else {
+        *value = *slot;
+    }
+    return true;
+}
+
+static bool whpx_simulate_rdmsr(CPUState *cs)
+{
+    X86CPU *cpu = X86_CPU(cs);
+    CPUX86State *env = &cpu->env;
+    uint32_t msr = ECX(env);
+    uint64_t val = 0;
+
+    if (!whpx_access_msr(cs, msr, false, &val)) {
         error_report("WHPX: unknown msr 0x%x", msr);
-        x86_emul_raise_exception(&X86_CPU(cpu)->env, EXCP0D_GPF, 0);
+        x86_emul_raise_exception(env, EXCP0D_GPF, 0);
         return 1;
     }
 
@@ -1535,36 +1571,10 @@ static bool whpx_simulate_wrmsr(CPUState *cs)
     CPUX86State *env = &cpu->env;
     uint32_t msr = ECX(env);
     uint64_t data = ((uint64_t)EDX(env) << 32) | EAX(env);
-    uint64_t *slot;
-    WHV_REGISTER_NAME name;
 
-    if (whpx_sysenter_msr(cs, msr, &slot, &name)) {
-        WHV_REGISTER_VALUE reg = {
-            .Reg64 = is_host_cpu_intel() ? data : (uint32_t)data,
-        };
-
-        *slot = data;
-        whp_dispatch.WHvSetVirtualProcessorRegisters(whpx_global.partition,
-                                                     cs->cpu_index, &name, 1,
-                                                     &reg);
-        return 0;
-    }
-
-    switch (msr) {
-    case MSR_IA32_SYSENTER_CS:
-        env->sysenter_cs = data;
-        break;
-    case MSR_IA32_MISC_ENABLE:
-        env->msr_ia32_misc_enable = data;
-        break;
-    case MSR_IA32_FEATURE_CONTROL:
-        env->msr_ia32_feature_control = data;
-        break;
-    case 0xce: /* MSR_PLATFORM_INFO */
-        break;
-    default:
+    if (!whpx_access_msr(cs, msr, true, &data)) {
         error_report("WHPX: unknown msr 0x%x val %llx", msr, data);
-        x86_emul_raise_exception(&X86_CPU(cpu)->env, EXCP0D_GPF, 0);
+        x86_emul_raise_exception(env, EXCP0D_GPF, 0);
         return 1;
     }
 
